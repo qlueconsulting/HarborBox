@@ -1,0 +1,97 @@
+{% extends "base.html" %}
+{% block title %}Sites &amp; Ports — HarborBox Admin{% endblock %}
+{% block content %}
+<div class="card">
+  <h2>Assign New Site &amp; Port</h2>
+  <p class="muted">
+    One user can own multiple sites, each with its own dedicated HTTP port in
+    <code>{{ settings.port_range_start }}–{{ settings.port_range_end }}</code>.
+  </p>
+  <form method="post" action="/admin/sites/create">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="grid-2">
+      <div class="form-row">
+        <label for="user_id">Owner</label>
+        <select id="user_id" name="user_id" required>
+          {% for u in users %}
+            <option value="{{ u.id }}">{{ u.username }} ({{ u.role }})</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="form-row">
+        <label for="name">Site Name (folder under <code>~/sites/&lt;name&gt;</code>)</label>
+        <input id="name" name="name" type="text" placeholder="portfolio" required>
+      </div>
+      <div class="form-row">
+        <label for="port">Assigned Port (leave blank for next free: {{ suggested_port or "none" }})</label>
+        <input id="port" name="port" type="number" min="{{ settings.port_range_start }}" max="{{ settings.port_range_end }}" value="{{ suggested_port or '' }}">
+      </div>
+      <div class="form-row">
+        <label for="mode">Initial Mode</label>
+        <select id="mode" name="mode">
+          <option value="static" selected>Static Website (Caddy)</option>
+          <option value="app">Dynamic App (Node.js / Python)</option>
+        </select>
+      </div>
+      <div class="form-row">
+        <label for="static_dir">Static Directory (if static)</label>
+        <input id="static_dir" name="static_dir" type="text" value="public">
+      </div>
+      <div class="form-row">
+        <label for="start_command">Start Command (required if app)</label>
+        <input id="start_command" name="start_command" type="text" placeholder="node server.js">
+      </div>
+    </div>
+    <div class="checkbox-row">
+      <input id="spa_fallback" name="spa_fallback" type="checkbox">
+      <label for="spa_fallback">Enable SPA fallback (<code>try_files {path} /index.html</code>)</label>
+    </div>
+    <button type="submit" class="btn">Create Site</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2>All Assigned Sites</h2>
+  {% if sites %}
+  <table>
+    <thead>
+      <tr>
+        <th>Port</th>
+        <th>Owner</th>
+        <th>Site</th>
+        <th>Mode</th>
+        <th>Status</th>
+        <th>Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for s in sites %}
+      <tr>
+        <td><code>:{{ s.port }}</code></td>
+        <td>{{ s.username }}</td>
+        <td><a href="/sites/{{ s.id }}"><strong>{{ s.name }}</strong></a></td>
+        <td><code>{{ s.mode }}</code></td>
+        <td><span class="badge badge-{{ s.status.state|lower }}">{{ s.status.state }}</span></td>
+        <td>
+          <div style="display:flex;gap:0.45rem;flex-wrap:wrap;align-items:center;">
+            <a href="/sites/{{ s.id }}" class="btn btn-secondary btn-sm">Open</a>
+            <form method="post" action="/admin/sites/{{ s.id }}/port" class="inline-form">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="number" name="port" value="{{ s.port }}" min="{{ settings.port_range_start }}" max="{{ settings.port_range_end }}" style="width:88px;">
+              <button type="submit" class="btn btn-secondary btn-sm">Move Port</button>
+            </form>
+            <form method="post" action="/admin/sites/{{ s.id }}/delete" class="inline-form" onsubmit="return confirm('Unregister site {{ s.name }} (port {{ s.port }})? Files in ~/sites/{{ s.name }} stay on disk.');">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit" class="btn btn-danger btn-sm">Remove</button>
+            </form>
+          </div>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+    <p class="muted">No sites assigned yet.</p>
+  {% endif %}
+</div>
+{% endblock %}

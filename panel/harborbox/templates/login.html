@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}Sign In — HarborBox{% endblock %}
+{% block content %}
+<div class="card">
+  <h2 style="margin-bottom:0.25rem;">Harbor<span style="color:var(--accent);">Box</span></h2>
+  <p class="muted" style="margin-top:0;">Sign in with your Web UI / SSH credentials.</p>
+
+  {% if error %}
+    <div class="flash flash-err">{{ error }}</div>
+  {% endif %}
+
+  <form method="post" action="/login">
+    <div class="form-row">
+      <label for="username">Username</label>
+      <input id="username" name="username" type="text" value="{{ entered_username or '' }}" required autofocus>
+    </div>
+    <div class="form-row">
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" required>
+    </div>
+    <button type="submit" class="btn" style="width:100%;">Sign In</button>
+  </form>
+</div>
+{% endblock %}

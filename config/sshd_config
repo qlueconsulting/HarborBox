@@ -1,0 +1,22 @@
+Port 22
+AddressFamily any
+ListenAddress 0.0.0.0
+
+HostKey /data/ssh_host_keys/ssh_host_ed25519_key
+HostKey /data/ssh_host_keys/ssh_host_rsa_key
+HostKey /data/ssh_host_keys/ssh_host_ecdsa_key
+
+PermitRootLogin no
+PasswordAuthentication yes
+PubkeyAuthentication yes
+KbdInteractiveAuthentication no
+UsePAM yes
+
+AllowTcpForwarding yes
+X11Forwarding no
+PrintMotd no
+ClientAliveInterval 60
+ClientAliveCountMax 3
+
+AcceptEnv LANG LC_*
+Subsystem sftp internal-sftp

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}HarborBox{% endblock %}</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  {% if current_user %}
+  <header class="topbar">
+    <div style="display:flex;align-items:center;gap:1.5rem;flex-wrap:wrap;">
+      <a class="brand" href="/">Harbor<span>Box</span></a>
+      <nav class="nav">
+        <a href="/">Dashboard</a>
+        <a href="/account">Account &amp; SSH</a>
+        {% if current_user.role == 'admin' %}
+          <a href="/admin/users">Users</a>
+          <a href="/admin/sites">Sites &amp; Ports</a>
+          <a href="/admin/proxy-guide">OPNsense Guide</a>
+        {% endif %}
+      </nav>
+    </div>
+    <div class="user-pill">
+      <span>{{ current_user.username }} <span class="badge badge-role">{{ current_user.role }}</span></span>
+      <form method="post" action="/logout" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn btn-secondary btn-sm">Sign Out</button>
+      </form>
+    </div>
+  </header>
+  {% endif %}
+
+  <main class="{% if current_user %}container{% else %}login-wrap{% endif %}">
+    {% if flash %}
+      <div class="flash {% if flash.kind == 'err' %}flash-err{% else %}flash-ok{% endif %}">
+        {{ flash.msg }}
+      </div>
+    {% endif %}
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

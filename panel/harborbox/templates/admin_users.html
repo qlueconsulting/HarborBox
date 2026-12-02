@@ -1,0 +1,93 @@
+{% extends "base.html" %}
+{% block title %}Users — HarborBox Admin{% endblock %}
+{% block content %}
+<div class="card">
+  <h2>Create User</h2>
+  <p class="muted">Creates a Web UI account and a matching Linux SSH/SFTP user (<code>/home/&lt;username&gt;</code>).</p>
+  <form method="post" action="/admin/users/create">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="grid-2">
+      <div class="form-row">
+        <label for="username">Username (lowercase, 2–31 chars)</label>
+        <input id="username" name="username" type="text" placeholder="alice" required>
+      </div>
+      <div class="form-row">
+        <label for="role">Role</label>
+        <select id="role" name="role">
+          <option value="user" selected>User (SSH + own sites)</option>
+          <option value="admin">Admin (full control)</option>
+        </select>
+      </div>
+    </div>
+    <div class="form-row">
+      <label for="password">Initial Password (min 8 chars; used for Web UI &amp; SSH/SFTP)</label>
+      <input id="password" name="password" type="password" minlength="8" required>
+    </div>
+    <div class="form-row">
+      <label for="ssh_public_key">Optional Initial SSH Public Key</label>
+      <textarea id="ssh_public_key" name="ssh_public_key" rows="2" placeholder="ssh-ed25519 AAAA..."></textarea>
+    </div>
+    <button type="submit" class="btn">Create User</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2>Existing Users</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Username</th>
+        <th>Role</th>
+        <th>UID</th>
+        <th>Sites</th>
+        <th>SSH Keys</th>
+        <th>Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for u in users %}
+      <tr>
+        <td><strong>{{ u.username }}</strong></td>
+        <td><span class="badge badge-role">{{ u.role }}</span></td>
+        <td><code>{{ u.linux_uid }}</code></td>
+        <td>{{ u.site_count }}</td>
+        <td>{{ u.ssh_keys|length }}</td>
+        <td>
+          <div style="display:flex;gap:0.5rem;flex-wrap:wrap;align-items:center;">
+            <form method="post" action="/admin/users/{{ u.id }}/password" class="inline-form">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="password" name="new_password" placeholder="New password" minlength="8" required style="width:140px;">
+              <button type="submit" class="btn btn-secondary btn-sm">Reset PW</button>
+            </form>
+            {% if u.id != current_user.id %}
+            <form method="post" action="/admin/users/{{ u.id }}/delete" class="inline-form" onsubmit="return confirm('Delete user {{ u.username }} and all their site bindings?');">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit" class="btn btn-danger btn-sm">Delete</button>
+            </form>
+            {% endif %}
+          </div>
+          <details style="margin-top:0.4rem;">
+            <summary class="muted" style="cursor:pointer;">Manage SSH keys ({{ u.ssh_keys|length }})</summary>
+            <div style="margin-top:0.5rem;">
+              {% for k in u.ssh_keys %}
+                <div class="muted" style="margin-bottom:0.25rem;">
+                  <strong>{{ k.label }}</strong>: <code>{{ k.public_key[:44] }}...</code>
+                </div>
+              {% endfor %}
+              <form method="post" action="/admin/users/{{ u.id }}/ssh-keys/add" style="margin-top:0.4rem;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="label" value="admin-added">
+                <div style="display:flex;gap:0.4rem;">
+                  <input type="text" name="public_key" placeholder="ssh-ed25519 AAAA..." required>
+                  <button type="submit" class="btn btn-secondary btn-sm">Add Key</button>
+                </div>
+              </form>
+            </div>
+          </details>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}

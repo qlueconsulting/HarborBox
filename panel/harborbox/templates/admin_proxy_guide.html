@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}OPNsense Reverse Proxy Guide — HarborBox{% endblock %}
+{% block content %}
+<div class="card">
+  <h2>OPNsense Reverse Proxy Backend Map</h2>
+  <p class="muted">
+    HarborBox serves every assigned site over plain HTTP on its dedicated port so OPNsense can terminate TLS
+    with your self-signed certificate and route hostnames cleanly.
+  </p>
+
+  {% if sites %}
+  <table>
+    <thead>
+      <tr>
+        <th>Owner</th>
+        <th>Site</th>
+        <th>Mode</th>
+        <th>Upstream Backend (for OPNsense)</th>
+        <th>Suggested Hostname</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for s in sites %}
+      <tr>
+        <td>{{ s.username }}</td>
+        <td><a href="/sites/{{ s.id }}">{{ s.name }}</a></td>
+        <td><code>{{ s.mode }}</code></td>
+        <td><code>http://{{ host_display }}:{{ s.port }}</code></td>
+        <td><code>{{ s.name }}.{{ s.username }}.internal.lan</code></td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+    <p class="muted">Create sites under <a href="/admin/sites">Sites &amp; Ports</a> to populate backend targets.</p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h3>OPNsense Configuration Notes</h3>
+  <ul>
+    <li><strong>TLS Termination:</strong> Terminate HTTPS (443) on OPNsense using your internal CA / self-signed certificate, and forward to HarborBox over plain HTTP (<code>{{ host_display }}:&lt;assigned-port&gt;</code>).</li>
+    <li><strong>Headers &amp; WebSockets:</strong> Enable <code>X-Forwarded-For</code>, <code>X-Forwarded-Proto</code>, and WebSocket upgrade headers (useful for Next.js/Vite/FastAPI apps).</li>
+    <li><strong>Web UI Behind OPNsense:</strong> You can also proxy the HarborBox Web UI itself (<code>http://{{ host_display }}:8000</code>). If you only access the panel over HTTPS via OPNsense, set <code>COOKIE_SECURE=true</code> in <code>.env</code>.</li>
+  </ul>
+</div>
+{% endblock %}

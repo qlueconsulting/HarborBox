@@ -1,0 +1,27 @@
+services:
+  harborbox:
+    image: ${HARBORBOX_IMAGE:-ghcr.io/qlueconsulting/harborbox:latest}
+    # To build locally instead of pulling from GHCR, uncomment:
+    # build: .
+    container_name: harborbox
+    restart: unless-stopped
+    environment:
+      ADMIN_USER: ${ADMIN_USER:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-change-me-to-a-strong-password}
+      PORT_RANGE_START: ${PORT_RANGE_START:-8100}
+      PORT_RANGE_END: ${PORT_RANGE_END:-8150}
+      SSH_PORT: ${SSH_PORT:-2222}
+      PUBLIC_HOST: ${PUBLIC_HOST:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      TZ: ${TZ:-UTC}
+    ports:
+      - "${PANEL_PORT:-8000}:8000"
+      - "${SSH_PORT:-2222}:22"
+      - "${PORT_RANGE_START:-8100}-${PORT_RANGE_END:-8150}:${PORT_RANGE_START:-8100}-${PORT_RANGE_END:-8150}"
+    volumes:
+      - harborbox_data:/data
+      - harborbox_home:/home
+
+volumes:
+  harborbox_data:
+  harborbox_home:

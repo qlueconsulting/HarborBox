@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+{% block title %}Account &amp; SSH — HarborBox{% endblock %}
+{% block content %}
+<div class="grid-2">
+  <div class="card">
+    <h2>Change Password</h2>
+    <p class="muted">Updates both your Web UI login and your SSH / SFTP Linux password.</p>
+    <form method="post" action="/account/password">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="form-row">
+        <label for="current_password">Current Password</label>
+        <input id="current_password" name="current_password" type="password" required>
+      </div>
+      <div class="form-row">
+        <label for="new_password">New Password (min 8 chars)</label>
+        <input id="new_password" name="new_password" type="password" minlength="8" required>
+      </div>
+      <div class="form-row">
+        <label for="confirm_password">Confirm New Password</label>
+        <input id="confirm_password" name="confirm_password" type="password" minlength="8" required>
+      </div>
+      <button type="submit" class="btn">Update Password</button>
+    </form>
+  </div>
+
+  <div class="card">
+    <h2>CLI API Token</h2>
+    <p class="muted">
+      Stored automatically in <code>~/.harborbox-token</code> inside your SSH home directory for the <code>site</code> CLI.
+    </p>
+    <pre>{{ current_user.api_token }}</pre>
+    <form method="post" action="/account/token/rotate">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="btn btn-secondary btn-sm">Rotate CLI Token</button>
+    </form>
+  </div>
+</div>
+
+<div class="card">
+  <h2>SSH Public Keys</h2>
+  <p class="muted">Keys added here are written to <code>~/.ssh/authorized_keys</code> for SSH, SFTP, SCP, rsync, and VS Code Remote-SSH.</p>
+
+  {% if ssh_keys %}
+  <table style="margin-bottom:1rem;">
+    <thead>
+      <tr>
+        <th>Label</th>
+        <th>Public Key</th>
+        <th>Added</th>
+        <th></th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for k in ssh_keys %}
+      <tr>
+        <td><strong>{{ k.label }}</strong></td>
+        <td><code>{{ k.public_key[:56] }}{% if k.public_key|length > 56 %}...{% endif %}</code></td>
+        <td class="muted">{{ k.created_at }}</td>
+        <td style="text-align:right;">
+          <form method="post" action="/account/ssh-keys/{{ k.id }}/delete" class="inline-form">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="btn btn-danger btn-sm">Remove</button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+    <p class="muted">No SSH keys configured yet.</p>
+  {% endif %}
+
+  <form method="post" action="/account/ssh-keys/add">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="form-row">
+      <label for="label">Key Label</label>
+      <input id="label" name="label" type="text" placeholder="laptop-ed25519" required>
+    </div>
+    <div class="form-row">
+      <label for="public_key">SSH Public Key</label>
+      <textarea id="public_key" name="public_key" rows="2" placeholder="ssh-ed25519 AAAA... user@host" required></textarea>
+    </div>
+    <button type="submit" class="btn">Add SSH Key</button>
+  </form>
+</div>
+{% endblock %}

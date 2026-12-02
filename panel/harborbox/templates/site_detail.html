@@ -1,0 +1,162 @@
+{% extends "base.html" %}
+{% block title %}{{ site.name }} — HarborBox{% endblock %}
+{% block content %}
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:1rem;">
+    <div>
+      <h2 style="margin-bottom:0.2rem;">{{ site.name }} <span class="badge badge-{{ site_status.state|lower }}">{{ site_status.state }}</span></h2>
+      <div class="muted">
+        Owner: <code>{{ site.username }}</code> &middot;
+        Assigned Port: <code>{{ site.port }}</code> &middot;
+        HTTP Backend: <code>http://{{ host_display }}:{{ site.port }}</code>
+      </div>
+    </div>
+    {% if site.mode == 'app' %}
+    <div style="display:flex;gap:0.5rem;">
+      <form method="post" action="/sites/{{ site.id }}/action" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="action" value="start">
+        <button type="submit" class="btn btn-sm">Start</button>
+      </form>
+      <form method="post" action="/sites/{{ site.id }}/action" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="action" value="restart">
+        <button type="submit" class="btn btn-secondary btn-sm">Restart</button>
+      </form>
+      <form method="post" action="/sites/{{ site.id }}/action" class="inline-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="action" value="stop">
+        <button type="submit" class="btn btn-danger btn-sm">Stop</button>
+      </form>
+    </div>
+    {% endif %}
+  </div>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <h3>Runtime Configuration</h3>
+    <form method="post" action="/sites/{{ site.id }}/config">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="form-row">
+        <label for="mode">Serving Mode</label>
+        <select id="mode" name="mode" onchange="toggleModeFields()">
+          <option value="static" {% if site.mode == 'static' %}selected{% endif %}>Static Website (Caddy)</option>
+          <option value="app" {% if site.mode == 'app' %}selected{% endif %}>Dynamic App (Node.js / Python / Custom)</option>
+        </select>
+      </div>
+
+      <div id="static-fields">
+        <div class="form-row">
+          <label for="static_dir">Static Root (relative to <code>~/sites/{{ site.name }}</code>)</label>
+          <input id="static_dir" name="static_dir" type="text" value="{{ site.static_dir }}">
+        </div>
+        <div class="checkbox-row">
+          <input id="spa_fallback" name="spa_fallback" type="checkbox" {% if site.spa_fallback %}checked{% endif %}>
+          <label for="spa_fallback">SPA fallback (route unknown paths to <code>/index.html</code>)</label>
+        </div>
+      </div>
+
+      <div id="app-fields">
+        <div class="form-row">
+          <label for="work_dir">Working Directory (relative to <code>~/sites/{{ site.name }}</code>)</label>
+          <input id="work_dir" name="work_dir" type="text" value="{{ site.work_dir }}">
+        </div>
+        <div class="form-row">
+          <label for="start_command">Start Command (must listen on <code>0.0.0.0:$PORT</code>)</label>
+          <input id="start_command" name="start_command" type="text" value="{{ site.start_command }}" placeholder="e.g. node server.js  or  uvicorn main:app --host 0.0.0.0 --port $PORT">
+        </div>
+        <div class="checkbox-row">
+          <input id="auto_start" name="auto_start" type="checkbox" {% if site.auto_start %}checked{% endif %}>
+          <label for="auto_start">Auto-start when container boots</label>
+        </div>
+      </div>
+
+      <button type="submit" class="btn">Save &amp; Apply</button>
+    </form>
+  </div>
+
+  <div class="card">
+    <h3>Environment Variables</h3>
+    <p class="muted"><code>PORT={{ site.port }}</code>, <code>HOST=0.0.0.0</code>, and <code>SITE_NAME={{ site.name }}</code> are injected automatically.</p>
+
+    {% if site.env %}
+    <table style="margin-bottom:1rem;">
+      <thead>
+        <tr>
+          <th>Key</th>
+          <th>Value</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for k, v in site.env|dictsort %}
+        <tr>
+          <td><code>{{ k }}</code></td>
+          <td><code>{{ v }}</code></td>
+          <td style="text-align:right;">
+            <form method="post" action="/sites/{{ site.id }}/env/delete" class="inline-form">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <input type="hidden" name="key" value="{{ k }}">
+              <button type="submit" class="btn btn-danger btn-sm">Delete</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+
+    <form method="post" action="/sites/{{ site.id }}/env/set">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="grid-2" style="gap:0.65rem;">
+        <div class="form-row">
+          <label for="env_key">Key</label>
+          <input id="env_key" name="key" type="text" placeholder="NODE_ENV" required>
+        </div>
+        <div class="form-row">
+          <label for="env_value">Value</label>
+          <input id="env_value" name="value" type="text" placeholder="production">
+        </div>
+      </div>
+      <button type="submit" class="btn btn-secondary btn-sm">Set Variable</button>
+    </form>
+  </div>
+</div>
+
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;">
+    <h3 style="margin:0;">Logs</h3>
+    <button type="button" class="btn btn-secondary btn-sm" onclick="refreshLogs()">Refresh Logs</button>
+  </div>
+  <div class="grid-2" style="margin-top:0.75rem;">
+    <div>
+      <div class="muted">stdout</div>
+      <pre id="stdout-log" class="log-box">{{ logs.stdout or "(empty)" }}</pre>
+    </div>
+    <div>
+      <div class="muted">stderr</div>
+      <pre id="stderr-log" class="log-box">{{ logs.stderr or "(empty)" }}</pre>
+    </div>
+  </div>
+</div>
+
+<script>
+function toggleModeFields() {
+  const mode = document.getElementById('mode').value;
+  document.getElementById('static-fields').style.display = mode === 'static' ? 'block' : 'none';
+  document.getElementById('app-fields').style.display = mode === 'app' ? 'block' : 'none';
+}
+toggleModeFields();
+
+async function refreshLogs() {
+  try {
+    const res = await fetch('/sites/{{ site.id }}/logs?lines=150');
+    if (!res.ok) return;
+    const data = await res.json();
+    document.getElementById('stdout-log').textContent = data.stdout || '(empty)';
+    document.getElementById('stderr-log').textContent = data.stderr || '(empty)';
+  } catch (e) {}
+}
+</script>
+{% endblock %}

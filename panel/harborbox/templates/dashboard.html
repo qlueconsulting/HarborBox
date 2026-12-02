@@ -1,0 +1,110 @@
+{% extends "base.html" %}
+{% block title %}Dashboard — HarborBox{% endblock %}
+{% block content %}
+{% if current_user.role == 'admin' %}
+<div class="stats">
+  <div class="stat">
+    <div class="stat-label">Total Users</div>
+    <div class="stat-value">{{ users|length }}</div>
+  </div>
+  <div class="stat">
+    <div class="stat-label">Assigned Sites</div>
+    <div class="stat-value">{{ all_sites|length }}</div>
+  </div>
+  <div class="stat">
+    <div class="stat-label">Port Pool Usage</div>
+    <div class="stat-value">{{ used_ports }} / {{ total_ports }}</div>
+  </div>
+  <div class="stat">
+    <div class="stat-label">Port Range</div>
+    <div class="stat-value" style="font-size:1.2rem;">{{ settings.port_range_start }}–{{ settings.port_range_end }}</div>
+  </div>
+</div>
+{% endif %}
+
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap;">
+    <h2 style="margin:0;">My Websites &amp; Apps</h2>
+    <a href="/account" class="btn btn-secondary btn-sm">Manage SSH Keys &amp; Password</a>
+  </div>
+  {% if my_sites %}
+  <table style="margin-top:0.75rem;">
+    <thead>
+      <tr>
+        <th>Site</th>
+        <th>Assigned Port</th>
+        <th>Mode</th>
+        <th>Status</th>
+        <th>Directory</th>
+        <th>Actions</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for s in my_sites %}
+      <tr>
+        <td><a href="/sites/{{ s.id }}"><strong>{{ s.name }}</strong></a></td>
+        <td><code>:{{ s.port }}</code></td>
+        <td><code>{{ s.mode }}</code></td>
+        <td><span class="badge badge-{{ s.status.state|lower }}">{{ s.status.state }}</span></td>
+        <td><code>~/sites/{{ s.name }}</code></td>
+        <td>
+          <a href="/sites/{{ s.id }}" class="btn btn-sm">Manage</a>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+    <p class="muted" style="margin-top:0.75rem;">
+      No sites have been assigned to your account yet.
+      {% if current_user.role == 'admin' %}
+        Go to <a href="/admin/sites">Sites &amp; Ports</a> to assign one.
+      {% else %}
+        Ask an administrator to assign a site and port to your account.
+      {% endif %}
+    </p>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h3>SSH, SFTP &amp; CLI Quickstart</h3>
+  <p class="muted">Connect remotely to upload files, install Node.js/Python dependencies, and control your apps.</p>
+  <pre>SSH:   ssh -p {{ settings.ssh_port }} {{ current_user.username }}@{{ host_display }}
+SFTP:  sftp -P {{ settings.ssh_port }} {{ current_user.username }}@{{ host_display }}
+Sites: ~/sites/&lt;site-name&gt;/
+CLI:   site list | site status &lt;name&gt; | site restart &lt;name&gt; | site logs &lt;name&gt;</pre>
+</div>
+
+{% if current_user.role == 'admin' and all_sites %}
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:1rem;">
+    <h3 style="margin:0;">All Hosted Sites (Admin Overview)</h3>
+    <a href="/admin/sites" class="btn btn-secondary btn-sm">Manage All Sites</a>
+  </div>
+  <table style="margin-top:0.75rem;">
+    <thead>
+      <tr>
+        <th>Owner</th>
+        <th>Site</th>
+        <th>Port</th>
+        <th>Mode</th>
+        <th>Status</th>
+        <th>Detail</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for s in all_sites %}
+      <tr>
+        <td>{{ s.username }}</td>
+        <td><a href="/sites/{{ s.id }}">{{ s.name }}</a></td>
+        <td><code>:{{ s.port }}</code></td>
+        <td><code>{{ s.mode }}</code></td>
+        <td><span class="badge badge-{{ s.status.state|lower }}">{{ s.status.state }}</span></td>
+        <td class="muted">{{ s.status.detail }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endif %}
+{% endblock %}

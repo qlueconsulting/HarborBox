@@ -1,0 +1,800 @@
+"""FastAPI Web UI and REST API for HarborBox."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request, status
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel
+
+from .bootstrap import run_bootstrap
+from .config import Settings
+from .db import Database
+from .security import (
+    SessionManager,
+    ValidationError,
+    generate_api_token,
+    hash_linux_password,
+    hash_panel_password,
+    validate_env_key,
+    validate_env_value,
+    validate_port,
+    validate_rel_subpath,
+    validate_site_name,
+    validate_ssh_public_key,
+    validate_start_command,
+    validate_username,
+    verify_panel_password,
+)
+from .system import SystemManager
+
+PACKAGE_DIR = Path(__file__).resolve().parent
+TEMPLATES_DIR = PACKAGE_DIR / "templates"
+STATIC_DIR = PACKAGE_DIR / "static"
+
+SESSION_COOKIE_NAME = "harborbox_session"
+FLASH_COOKIE_NAME = "harborbox_flash"
+
+
+class SiteConfigPatch(BaseModel):
+    mode: str | None = None
+    start_command: str | None = None
+    static_dir: str | None = None
+    work_dir: str | None = None
+    spa_fallback: bool | None = None
+    auto_start: bool | None = None
+
+
+class EnvValuePut(BaseModel):
+    value: str
+
+
+def _redirect(url: str, flash_msg: str | None = None, flash_kind: str = "ok") -> RedirectResponse:
+    resp = RedirectResponse(url=url, status_code=status.HTTP_303_SEE_OTHER)
+    if flash_msg:
+        payload = json.dumps({"kind": flash_kind, "msg": flash_msg})
+        resp.set_cookie(FLASH_COOKIE_NAME, quote(payload), max_age=30, httponly=True, samesite="lax")
+    return resp
+
+
+def _pop_flash(request: Request) -> dict[str, str] | None:
+    raw = request.cookies.get(FLASH_COOKIE_NAME)
+    if not raw:
+        return None
+    try:
+        from urllib.parse import unquote
+
+        data = json.loads(unquote(raw))
+        if isinstance(data, dict) and "msg" in data:
+            return {"kind": str(data.get("kind", "ok")), "msg": str(data["msg"])}
+    except Exception:
+        return None
+    return None
+
+
+def create_app(settings: Settings | None = None, bootstrap_on_start: bool = False) -> FastAPI:
+    cfg = settings or Settings.from_env()
+    sys_mgr = SystemManager(cfg)
+    sys_mgr.ensure_directories()
+    secret = cfg.resolve_session_secret()
+    db = Database(cfg.db_path, cfg)
+    db.init_schema()
+    if bootstrap_on_start:
+        run_bootstrap(cfg)
+
+    sessions = SessionManager(secret)
+    templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+
+    app = FastAPI(title="HarborBox", version="0.1.0", docs_url=None, redoc_url=None)
+    app.state.settings = cfg
+    app.state.db = db
+    app.state.sys = sys_mgr
+    app.state.sessions = sessions
+
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    # ---- Helpers ----
+
+    def _current_session_user(request: Request) -> tuple[dict | None, str | None]:
+        token = request.cookies.get(SESSION_COOKIE_NAME)
+        parsed = sessions.parse_session_token(token)
+        if not parsed:
+            return None, None
+        user = db.get_user_by_id(int(parsed["uid"]))
+        if not user:
+            return None, None
+        return user, str(parsed["nonce"])
+
+    def _require_web_user(request: Request) -> tuple[dict, str]:
+        user, nonce = _current_session_user(request)
+        if not user or not nonce:
+            raise HTTPException(status_code=status.HTTP_303_SEE_OTHER, headers={"Location": "/login"})
+        return user, nonce
+
+    def _require_admin_user(request: Request) -> tuple[dict, str]:
+        user, nonce = _require_web_user(request)
+        if user["role"] != "admin":
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Administrator access required.")
+        return user, nonce
+
+    def _verify_csrf(nonce: str, csrf_token: str | None) -> None:
+        if not sessions.verify_csrf(nonce, csrf_token):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid or missing CSRF token.")
+
+    def _can_access_site(user: dict, site: dict) -> bool:
+        return user["role"] == "admin" or int(site["user_id"]) == int(user["id"])
+
+    def _render(request: Request, template_name: str, ctx: dict[str, Any], status_code: int = 200) -> HTMLResponse:
+        user, nonce = _current_session_user(request)
+        flash = _pop_flash(request)
+        host_display = cfg.public_host or request.url.hostname or "localhost"
+        full_ctx = {
+            "request": request,
+            "current_user": user,
+            "csrf_token": sessions.csrf_token_for(nonce) if nonce else "",
+            "flash": flash,
+            "settings": cfg,
+            "host_display": host_display,
+            **ctx,
+        }
+        resp = templates.TemplateResponse(request, template_name, full_ctx, status_code=status_code)
+        if flash is not None:
+            resp.delete_cookie(FLASH_COOKIE_NAME)
+        return resp
+
+    def _require_bearer_user(authorization: str | None = Header(default=None)) -> dict:
+        if not authorization or not authorization.startswith("Bearer "):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing Bearer token.")
+        token = authorization[len("Bearer ") :].strip()
+        if not token:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Empty Bearer token.")
+        user = db.get_user_by_token(token)
+        if not user:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API token.")
+        return user
+
+    def _enrich_sites(sites: list[dict]) -> list[dict]:
+        sup_statuses = sys_mgr.get_supervisor_statuses()
+        enriched = []
+        for s in sites:
+            item = dict(s)
+            item["status"] = sys_mgr.site_status(s, sup_statuses)
+            item["program_name"] = sys_mgr.program_name(s["username"], s["name"])
+            enriched.append(item)
+        return enriched
+
+    # ---- Health ----
+
+    @app.get("/healthz")
+    def healthz() -> dict[str, str]:
+        return {"status": "ok"}
+
+    # ---- Auth ----
+
+    @app.get("/login", response_class=HTMLResponse)
+    def login_page(request: Request):
+        user, _ = _current_session_user(request)
+        if user:
+            return _redirect("/")
+        return _render(request, "login.html", {"error": None})
+
+    @app.post("/login")
+    def login_submit(request: Request, username: str = Form(""), password: str = Form("")):
+        cleaned_user = username.strip().lower()
+        user = db.get_user_by_username(cleaned_user)
+        if not user or not verify_panel_password(password, user["password_hash"]):
+            return _render(
+                request,
+                "login.html",
+                {"error": "Invalid username or password.", "entered_username": cleaned_user},
+                status_code=401,
+            )
+        token = sessions.create_session_token(int(user["id"]))
+        resp = _redirect("/", f"Signed in as {user['username']}.")
+        resp.set_cookie(
+            SESSION_COOKIE_NAME,
+            token,
+            max_age=sessions.max_age_seconds,
+            httponly=True,
+            samesite="lax",
+            secure=cfg.cookie_secure,
+        )
+        return resp
+
+    @app.post("/logout")
+    def logout(request: Request, csrf_token: str = Form("")):
+        user, nonce = _require_web_user(request)
+        _verify_csrf(nonce, csrf_token)
+        resp = _redirect("/login", f"Signed out ({user['username']}).")
+        resp.delete_cookie(SESSION_COOKIE_NAME)
+        return resp
+
+    # ---- Dashboard ----
+
+    @app.get("/", response_class=HTMLResponse)
+    def dashboard(request: Request):
+        user, _ = _current_session_user(request)
+        if not user:
+            return _redirect("/login")
+
+        my_sites = _enrich_sites(db.list_sites(user_id=int(user["id"])))
+        all_sites = _enrich_sites(db.list_sites()) if user["role"] == "admin" else []
+        users = db.list_users() if user["role"] == "admin" else []
+        total_ports = cfg.port_range_end - cfg.port_range_start + 1
+        used_ports = len(db.list_sites())
+        return _render(
+            request,
+            "dashboard.html",
+            {
+                "my_sites": my_sites,
+                "all_sites": all_sites,
+                "users": users,
+                "total_ports": total_ports,
+                "used_ports": used_ports,
+            },
+        )
+
+    # ---- Site Detail & Actions ----
+
+    @app.get("/sites/{site_id}", response_class=HTMLResponse)
+    def site_detail(request: Request, site_id: int):
+        user, _ = _require_web_user(request)
+        site = db.get_site_by_id(site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found.")
+        if not _can_access_site(user, site):
+            raise HTTPException(status_code=403, detail="You do not own this site.")
+
+        site_status = sys_mgr.site_status(site)
+        logs = sys_mgr.read_site_logs(site, stream="both", lines=150)
+        return _render(
+            request,
+            "site_detail.html",
+            {
+                "site": site,
+                "site_status": site_status,
+                "logs": logs,
+                "program_name": sys_mgr.program_name(site["username"], site["name"]),
+            },
+        )
+
+    @app.post("/sites/{site_id}/config")
+    def site_update_config(
+        request: Request,
+        site_id: int,
+        csrf_token: str = Form(""),
+        mode: str = Form(...),
+        start_command: str = Form(""),
+        static_dir: str = Form("public"),
+        work_dir: str = Form("."),
+        spa_fallback: str | None = Form(None),
+        auto_start: str | None = Form(None),
+    ):
+        user, nonce = _require_web_user(request)
+        _verify_csrf(nonce, csrf_token)
+        site = db.get_site_by_id(site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found.")
+        if not _can_access_site(user, site):
+            raise HTTPException(status_code=403, detail="You do not own this site.")
+
+        try:
+            clean_mode = mode.strip().lower()
+            if clean_mode not in {"static", "app"}:
+                raise ValidationError("Mode must be 'static' or 'app'.")
+            clean_cmd = validate_start_command(start_command, clean_mode)
+            clean_static = validate_rel_subpath(static_dir, "static_dir", default="public")
+            clean_work = validate_rel_subpath(work_dir, "work_dir", default=".")
+            prev_mode = site["mode"]
+            updated = db.update_site_config(
+                site_id=site_id,
+                mode=clean_mode,
+                start_command=clean_cmd,
+                static_dir=clean_static,
+                work_dir=clean_work,
+                spa_fallback=spa_fallback is not None,
+                auto_start=auto_start is not None,
+            )
+            sys_mgr.apply_site_change(db, updated, prev_mode=prev_mode, restart_if_running=True)
+        except ValidationError as exc:
+            return _redirect(f"/sites/{site_id}", str(exc), flash_kind="err")
+        return _redirect(f"/sites/{site_id}", f"Updated configuration for '{site['name']}'.")
+
+    @app.post("/sites/{site_id}/action")
+    def site_action(
+        request: Request,
+        site_id: int,
+        csrf_token: str = Form(""),
+        action: str = Form(...),
+    ):
+        user, nonce = _require_web_user(request)
+        _verify_csrf(nonce, csrf_token)
+        site = db.get_site_by_id(site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found.")
+        if not _can_access_site(user, site):
+            raise HTTPException(status_code=403, detail="You do not own this site.")
+
+        try:
+            sys_mgr.control_site(site, action.strip().lower())
+        except ValidationError as exc:
+            return _redirect(f"/sites/{site_id}", str(exc), flash_kind="err")
+        return _redirect(f"/sites/{site_id}", f"Executed '{action}' on '{site['name']}'.")
+
+    @app.post("/sites/{site_id}/env/set")
+    def site_env_set(
+        request: Request,
+        site_id: int,
+        csrf_token: str = Form(""),
+        key: str = Form(...),
+        value: str = Form(""),
+    ):
+        user, nonce = _require_web_user(request)
+        _verify_csrf(nonce, csrf_token)
+        site = db.get_site_by_id(site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found.")
+        if not _can_access_site(user, site):
+            raise HTTPException(status_code=403, detail="You do not own this site.")
+
+        try:
+            clean_key = validate_env_key(key)
+            clean_val = validate_env_value(value)
+            env_dict = dict(site.get("env") or {})
+            env_dict[clean_key] = clean_val
+            updated = db.set_site_env(site_id, env_dict)
+            owner = db.get_user_by_id(int(updated["user_id"]))
+            assert owner is not None
+            sys_mgr.write_site_env_file(owner, updated)
+        except ValidationError as exc:
+            return _redirect(f"/sites/{site_id}", str(exc), flash_kind="err")
+        return _redirect(f"/sites/{site_id}", f"Saved environment variable {clean_key}. Restart app to apply.")
+
+    @app.post("/sites/{site_id}/env/delete")
+    def site_env_delete(
+        request: Request,
+        site_id: int,
+        csrf_token: str = Form(""),
+        key: str = Form(...),
+    ):
+        user, nonce = _require_web_user(request)
+        _verify_csrf(nonce, csrf_token)
+        site = db.get_site_by_id(site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found.")
+        if not _can_access_site(user, site):
+            raise HTTPException(status_code=403, detail="You do not own this site.")
+
+        env_dict = dict(site.get("env") or {})
+        env_dict.pop(key, None)
+        updated = db.set_site_env(site_id, env_dict)
+        owner = db.get_user_by_id(int(updated["user_id"]))
+        assert owner is not None
+        sys_mgr.write_site_env_file(owner, updated)
+        return _redirect(f"/sites/{site_id}", f"Removed environment variable {key}.")
+
+    @app.get("/sites/{site_id}/logs")
+    def site_logs_json(request: Request, site_id: int, lines: int = 150):
+        user, _ = _require_web_user(request)
+        site = db.get_site_by_id(site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found.")
+        if not _can_access_site(user, site):
+            raise HTTPException(status_code=403, detail="You do not own this site.")
+        return JSONResponse(sys_mgr.read_site_logs(site, stream="both", lines=lines))
+
+    # ---- User Self-Service Account ----
+
+    @app.get("/account", response_class=HTMLResponse)
+    def account_page(request: Request):
+        user, _ = _require_web_user(request)
+        keys = db.list_ssh_keys_for_user(int(user["id"]))
+        return _render(request, "account.html", {"ssh_keys": keys})
+
+    @app.post("/account/password")
+    def account_change_password(
+        request: Request,
+        csrf_token: str = Form(""),
+        current_password: str = Form(...),
+        new_password: str = Form(...),
+        confirm_password: str = Form(...),
+    ):
+        user, nonce = _require_web_user(request)
+        _verify_csrf(nonce, csrf_token)
+        if not verify_panel_password(current_password, user["password_hash"]):
+            return _redirect("/account", "Current password is incorrect.", flash_kind="err")
+        if new_password != confirm_password:
+            return _redirect("/account", "New passwords do not match.", flash_kind="err")
+        try:
+            p_hash = hash_panel_password(new_password)
+            l_hash = hash_linux_password(new_password, dry_run=cfg.dry_run)
+        except ValidationError as exc:
+            return _redirect("/account", str(exc), flash_kind="err")
+        db.update_user_passwords(int(user["id"]), p_hash, l_hash)
+        sys_mgr.update_linux_password(user["username"], l_hash)
+        return _redirect("/account", "Updated Web UI & SSH/SFTP password.")
+
+    @app.post("/account/ssh-keys/add")
+    def account_add_ssh_key(
+        request: Request,
+        csrf_token: str = Form(""),
+        label: str = Form("default"),
+        public_key: str = Form(...),
+    ):
+        user, nonce = _require_web_user(request)
+        _verify_csrf(nonce, csrf_token)
+        try:
+            clean_key = validate_ssh_public_key(public_key)
+        except ValidationError as exc:
+            return _redirect("/account", str(exc), flash_kind="err")
+        db.add_ssh_key(int(user["id"]), label, clean_key)
+        keys = db.list_ssh_keys_for_user(int(user["id"]))
+        sys_mgr.sync_ssh_keys(user, keys)
+        return _redirect("/account", "SSH public key added.")
+
+    @app.post("/account/ssh-keys/{key_id}/delete")
+    def account_delete_ssh_key(request: Request, key_id: int, csrf_token: str = Form("")):
+        user, nonce = _require_web_user(request)
+        _verify_csrf(nonce, csrf_token)
+        if db.delete_ssh_key(key_id, user_id=int(user["id"])):
+            keys = db.list_ssh_keys_for_user(int(user["id"]))
+            sys_mgr.sync_ssh_keys(user, keys)
+            return _redirect("/account", "SSH public key removed.")
+        return _redirect("/account", "SSH key not found.", flash_kind="err")
+
+    @app.post("/account/token/rotate")
+    def account_rotate_token(request: Request, csrf_token: str = Form("")):
+        user, nonce = _require_web_user(request)
+        _verify_csrf(nonce, csrf_token)
+        new_token = generate_api_token()
+        db.update_user_token(int(user["id"]), new_token)
+        updated_user = db.get_user_by_id(int(user["id"]))
+        assert updated_user is not None
+        sys_mgr.write_user_token_file(updated_user)
+        return _redirect("/account", "Rotated CLI API token and updated ~/.harborbox-token.")
+
+    # ---- Admin: Users ----
+
+    @app.get("/admin/users", response_class=HTMLResponse)
+    def admin_users_page(request: Request):
+        _require_admin_user(request)
+        users = db.list_users()
+        users_with_keys = []
+        for u in users:
+            entry = dict(u)
+            entry["ssh_keys"] = db.list_ssh_keys_for_user(int(u["id"]))
+            users_with_keys.append(entry)
+        return _render(request, "admin_users.html", {"users": users_with_keys})
+
+    @app.post("/admin/users/create")
+    def admin_create_user(
+        request: Request,
+        csrf_token: str = Form(""),
+        username: str = Form(...),
+        role: str = Form("user"),
+        password: str = Form(...),
+        ssh_public_key: str = Form(""),
+    ):
+        _, nonce = _require_admin_user(request)
+        _verify_csrf(nonce, csrf_token)
+        try:
+            clean_user = validate_username(username)
+            clean_role = role.strip().lower()
+            if clean_role not in {"admin", "user"}:
+                raise ValidationError("Role must be 'admin' or 'user'.")
+            p_hash = hash_panel_password(password)
+            l_hash = hash_linux_password(password, dry_run=cfg.dry_run)
+            clean_key = validate_ssh_public_key(ssh_public_key) if ssh_public_key.strip() else ""
+            created = db.create_user(
+                username=clean_user,
+                role=clean_role,
+                password_hash=p_hash,
+                linux_password_hash=l_hash,
+                api_token=generate_api_token(),
+            )
+            sys_mgr.ensure_linux_user(created)
+            if clean_key:
+                db.add_ssh_key(int(created["id"]), "initial", clean_key)
+                sys_mgr.sync_ssh_keys(created, db.list_ssh_keys_for_user(int(created["id"])))
+        except ValidationError as exc:
+            return _redirect("/admin/users", str(exc), flash_kind="err")
+        return _redirect("/admin/users", f"Created user '{clean_user}' (UID {created['linux_uid']}).")
+
+    @app.post("/admin/users/{user_id}/password")
+    def admin_reset_user_password(
+        request: Request,
+        user_id: int,
+        csrf_token: str = Form(""),
+        new_password: str = Form(...),
+    ):
+        _, nonce = _require_admin_user(request)
+        _verify_csrf(nonce, csrf_token)
+        target = db.get_user_by_id(user_id)
+        if not target:
+            return _redirect("/admin/users", "User not found.", flash_kind="err")
+        try:
+            p_hash = hash_panel_password(new_password)
+            l_hash = hash_linux_password(new_password, dry_run=cfg.dry_run)
+        except ValidationError as exc:
+            return _redirect("/admin/users", str(exc), flash_kind="err")
+        db.update_user_passwords(user_id, p_hash, l_hash)
+        sys_mgr.update_linux_password(target["username"], l_hash)
+        return _redirect("/admin/users", f"Reset password for '{target['username']}'.")
+
+    @app.post("/admin/users/{user_id}/ssh-keys/add")
+    def admin_add_user_ssh_key(
+        request: Request,
+        user_id: int,
+        csrf_token: str = Form(""),
+        label: str = Form("admin-added"),
+        public_key: str = Form(...),
+    ):
+        _, nonce = _require_admin_user(request)
+        _verify_csrf(nonce, csrf_token)
+        target = db.get_user_by_id(user_id)
+        if not target:
+            return _redirect("/admin/users", "User not found.", flash_kind="err")
+        try:
+            clean_key = validate_ssh_public_key(public_key)
+        except ValidationError as exc:
+            return _redirect("/admin/users", str(exc), flash_kind="err")
+        db.add_ssh_key(user_id, label, clean_key)
+        sys_mgr.sync_ssh_keys(target, db.list_ssh_keys_for_user(user_id))
+        return _redirect("/admin/users", f"Added SSH key for '{target['username']}'.")
+
+    @app.post("/admin/users/{user_id}/delete")
+    def admin_delete_user(
+        request: Request,
+        user_id: int,
+        csrf_token: str = Form(""),
+        remove_home: str | None = Form(None),
+    ):
+        admin, nonce = _require_admin_user(request)
+        _verify_csrf(nonce, csrf_token)
+        target = db.get_user_by_id(user_id)
+        if not target:
+            return _redirect("/admin/users", "User not found.", flash_kind="err")
+        if int(target["id"]) == int(admin["id"]):
+            return _redirect("/admin/users", "Cannot delete the currently signed-in admin.", flash_kind="err")
+        if target["role"] == "admin" and db.count_admins() <= 1:
+            return _redirect("/admin/users", "Cannot delete the last admin account.", flash_kind="err")
+
+        user_sites = db.list_sites(user_id=user_id)
+        for s in user_sites:
+            sys_mgr.remove_site_runtime(db, s)
+        db.delete_user(user_id)
+        sys_mgr.write_caddyfile(db)
+        sys_mgr.reload_caddy()
+        sys_mgr.delete_linux_user(target["username"], remove_home=remove_home is not None)
+        return _redirect("/admin/users", f"Deleted user '{target['username']}' and {len(user_sites)} site(s).")
+
+    # ---- Admin: Sites & Ports ----
+
+    @app.get("/admin/sites", response_class=HTMLResponse)
+    def admin_sites_page(request: Request):
+        _require_admin_user(request)
+        sites = _enrich_sites(db.list_sites())
+        users = db.list_users()
+        try:
+            suggested_port = db.next_available_port()
+        except ValidationError:
+            suggested_port = None
+        return _render(
+            request,
+            "admin_sites.html",
+            {
+                "sites": sites,
+                "users": users,
+                "suggested_port": suggested_port,
+            },
+        )
+
+    @app.post("/admin/sites/create")
+    def admin_create_site(
+        request: Request,
+        csrf_token: str = Form(""),
+        user_id: int = Form(...),
+        name: str = Form(...),
+        port: str = Form(""),
+        mode: str = Form("static"),
+        start_command: str = Form(""),
+        static_dir: str = Form("public"),
+        work_dir: str = Form("."),
+        spa_fallback: str | None = Form(None),
+    ):
+        _, nonce = _require_admin_user(request)
+        _verify_csrf(nonce, csrf_token)
+        owner = db.get_user_by_id(user_id)
+        if not owner:
+            return _redirect("/admin/sites", "Selected user does not exist.", flash_kind="err")
+        try:
+            clean_name = validate_site_name(name)
+            clean_mode = mode.strip().lower()
+            if clean_mode not in {"static", "app"}:
+                raise ValidationError("Mode must be 'static' or 'app'.")
+            assigned_port = validate_port(int(port), cfg) if port.strip() else db.next_available_port()
+            clean_cmd = validate_start_command(start_command, clean_mode)
+            clean_static = validate_rel_subpath(static_dir, "static_dir", default="public")
+            clean_work = validate_rel_subpath(work_dir, "work_dir", default=".")
+            site = db.create_site(
+                user_id=user_id,
+                name=clean_name,
+                port=assigned_port,
+                mode=clean_mode,
+                start_command=clean_cmd,
+                static_dir=clean_static,
+                work_dir=clean_work,
+                spa_fallback=spa_fallback is not None,
+            )
+            sys_mgr.apply_site_change(db, site, prev_mode=None, restart_if_running=True)
+        except (ValidationError, ValueError) as exc:
+            return _redirect("/admin/sites", str(exc), flash_kind="err")
+        return _redirect("/admin/sites", f"Created site '{clean_name}' for '{owner['username']}' on port {site['port']}.")
+
+    @app.post("/admin/sites/{site_id}/port")
+    def admin_update_site_port(
+        request: Request,
+        site_id: int,
+        csrf_token: str = Form(""),
+        port: int = Form(...),
+    ):
+        _, nonce = _require_admin_user(request)
+        _verify_csrf(nonce, csrf_token)
+        site = db.get_site_by_id(site_id)
+        if not site:
+            return _redirect("/admin/sites", "Site not found.", flash_kind="err")
+        try:
+            new_port = validate_port(port, cfg)
+            updated = db.update_site_port(site_id, new_port)
+            sys_mgr.apply_site_change(db, updated, prev_mode=updated["mode"], restart_if_running=True)
+        except ValidationError as exc:
+            return _redirect("/admin/sites", str(exc), flash_kind="err")
+        return _redirect("/admin/sites", f"Reassigned '{site['name']}' to port {new_port}.")
+
+    @app.post("/admin/sites/{site_id}/delete")
+    def admin_delete_site(request: Request, site_id: int, csrf_token: str = Form("")):
+        _, nonce = _require_admin_user(request)
+        _verify_csrf(nonce, csrf_token)
+        site = db.get_site_by_id(site_id)
+        if not site:
+            return _redirect("/admin/sites", "Site not found.", flash_kind="err")
+        sys_mgr.remove_site_runtime(db, site)
+        db.delete_site(site_id)
+        sys_mgr.write_caddyfile(db)
+        sys_mgr.reload_caddy()
+        return _redirect("/admin/sites", f"Removed site '{site['name']}' (port {site['port']}). User files on disk were preserved.")
+
+    # ---- Admin: OPNsense Reverse Proxy Guide ----
+
+    @app.get("/admin/proxy-guide", response_class=HTMLResponse)
+    def admin_proxy_guide(request: Request):
+        _require_admin_user(request)
+        sites = _enrich_sites(db.list_sites())
+        return _render(request, "admin_proxy_guide.html", {"sites": sites})
+
+    # ---- Bearer JSON API v1 (for `site` CLI) ----
+
+    @app.get("/api/v1/sites")
+    def api_list_sites(user: dict = Depends(_require_bearer_user)):
+        sites = _enrich_sites(db.list_sites(user_id=int(user["id"])))
+        return {"username": user["username"], "sites": sites}
+
+    @app.get("/api/v1/sites/{name}")
+    def api_get_site(name: str, user: dict = Depends(_require_bearer_user)):
+        site = db.get_site_by_user_and_name(int(user["id"]), name.strip().lower())
+        if not site:
+            raise HTTPException(status_code=404, detail=f"Site '{name}' not found.")
+        site["status"] = sys_mgr.site_status(site)
+        return site
+
+    @app.post("/api/v1/sites/{name}/{action}")
+    def api_site_action(name: str, action: str, user: dict = Depends(_require_bearer_user)):
+        site = db.get_site_by_user_and_name(int(user["id"]), name.strip().lower())
+        if not site:
+            raise HTTPException(status_code=404, detail=f"Site '{name}' not found.")
+        try:
+            st = sys_mgr.control_site(site, action.strip().lower())
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"site": site["name"], "action": action, "status": st}
+
+    @app.patch("/api/v1/sites/{name}/config")
+    def api_patch_site_config(
+        name: str,
+        payload: SiteConfigPatch,
+        user: dict = Depends(_require_bearer_user),
+    ):
+        site = db.get_site_by_user_and_name(int(user["id"]), name.strip().lower())
+        if not site:
+            raise HTTPException(status_code=404, detail=f"Site '{name}' not found.")
+        try:
+            new_mode = (payload.mode if payload.mode is not None else site["mode"]).strip().lower()
+            if new_mode not in {"static", "app"}:
+                raise ValidationError("Mode must be 'static' or 'app'.")
+            raw_cmd = payload.start_command if payload.start_command is not None else site["start_command"]
+            new_cmd = validate_start_command(raw_cmd, new_mode)
+            new_static = validate_rel_subpath(
+                payload.static_dir if payload.static_dir is not None else site["static_dir"],
+                "static_dir",
+                default="public",
+            )
+            new_work = validate_rel_subpath(
+                payload.work_dir if payload.work_dir is not None else site["work_dir"],
+                "work_dir",
+                default=".",
+            )
+            new_spa = payload.spa_fallback if payload.spa_fallback is not None else bool(site["spa_fallback"])
+            new_auto = payload.auto_start if payload.auto_start is not None else bool(site["auto_start"])
+
+            prev_mode = site["mode"]
+            updated = db.update_site_config(
+                site_id=int(site["id"]),
+                mode=new_mode,
+                start_command=new_cmd,
+                static_dir=new_static,
+                work_dir=new_work,
+                spa_fallback=new_spa,
+                auto_start=new_auto,
+            )
+            sys_mgr.apply_site_change(db, updated, prev_mode=prev_mode, restart_if_running=True)
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        updated["status"] = sys_mgr.site_status(updated)
+        return updated
+
+    @app.get("/api/v1/sites/{name}/logs")
+    def api_site_logs(
+        name: str,
+        stream: str = "both",
+        lines: int = 100,
+        user: dict = Depends(_require_bearer_user),
+    ):
+        site = db.get_site_by_user_and_name(int(user["id"]), name.strip().lower())
+        if not site:
+            raise HTTPException(status_code=404, detail=f"Site '{name}' not found.")
+        return sys_mgr.read_site_logs(site, stream=stream, lines=lines)
+
+    @app.get("/api/v1/sites/{name}/env")
+    def api_get_env(name: str, user: dict = Depends(_require_bearer_user)):
+        site = db.get_site_by_user_and_name(int(user["id"]), name.strip().lower())
+        if not site:
+            raise HTTPException(status_code=404, detail=f"Site '{name}' not found.")
+        return {"site": site["name"], "port": site["port"], "env": site.get("env") or {}}
+
+    @app.put("/api/v1/sites/{name}/env/{key}")
+    def api_put_env(name: str, key: str, payload: EnvValuePut, user: dict = Depends(_require_bearer_user)):
+        site = db.get_site_by_user_and_name(int(user["id"]), name.strip().lower())
+        if not site:
+            raise HTTPException(status_code=404, detail=f"Site '{name}' not found.")
+        try:
+            clean_key = validate_env_key(key)
+            clean_val = validate_env_value(payload.value)
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        env_dict = dict(site.get("env") or {})
+        env_dict[clean_key] = clean_val
+        updated = db.set_site_env(int(site["id"]), env_dict)
+        sys_mgr.write_site_env_file(user, updated)
+        return {"site": site["name"], "env": updated["env"]}
+
+    @app.delete("/api/v1/sites/{name}/env/{key}")
+    def api_delete_env(name: str, key: str, user: dict = Depends(_require_bearer_user)):
+        site = db.get_site_by_user_and_name(int(user["id"]), name.strip().lower())
+        if not site:
+            raise HTTPException(status_code=404, detail=f"Site '{name}' not found.")
+        env_dict = dict(site.get("env") or {})
+        existed = key in env_dict
+        env_dict.pop(key, None)
+        updated = db.set_site_env(int(site["id"]), env_dict)
+        sys_mgr.write_site_env_file(user, updated)
+        return {"site": site["name"], "deleted": existed, "env": updated["env"]}
+
+    return app
+
