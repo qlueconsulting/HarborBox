@@ -78,3 +78,39 @@ def test_site_cli_end_to_end(app, settings, capsys):
     with patch.object(Path, "home", return_value=settings.home_dir / "bob"):
         loaded = cli_mod.CliClient(base_url="http://127.0.0.1:8000")
         assert loaded.token == bob["api_token"]
+
+    # Check available ports
+    assert cli_mod.run_cli(["ports"], client=bridge) == 0
+    out = capsys.readouterr().out
+    assert "8100-8110" in out
+    assert "8101" in out
+
+    # Create a new static site with auto port (8101)
+    assert cli_mod.run_cli(["create", "blog", "--spa"], client=bridge) == 0
+    out = capsys.readouterr().out
+    assert "blog" in out
+    assert "port=8101" in out
+
+    # Create an app site on explicit port 8104
+    assert (
+        cli_mod.run_cli(
+            ["create", "myapi", "--port", "8104", "--mode", "app", "--cmd", "node api.js"],
+            client=bridge,
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "myapi" in out
+    assert "port=8104" in out
+
+    # Reassign port via config --port
+    assert cli_mod.run_cli(["config", "myapi", "--port", "8106"], client=bridge) == 0
+    out = capsys.readouterr().out
+    assert "port=8106" in out
+    assert 8104 in db.available_ports()
+
+    # Delete site and confirm port released
+    assert cli_mod.run_cli(["delete", "myapi"], client=bridge) == 0
+    out = capsys.readouterr().out
+    assert "8106" in out
+    assert 8106 in db.available_ports()

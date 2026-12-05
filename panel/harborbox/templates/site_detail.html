@@ -11,8 +11,9 @@
         HTTP Backend: <code>http://{{ host_display }}:{{ site.port }}</code>
       </div>
     </div>
-    {% if site.mode == 'app' %}
-    <div style="display:flex;gap:0.5rem;">
+    <div style="display:flex;gap:0.5rem;flex-wrap:wrap;align-items:center;">
+      <a href="/" class="btn btn-secondary btn-sm">&larr; Dashboard</a>
+      {% if site.mode == 'app' %}
       <form method="post" action="/sites/{{ site.id }}/action" class="inline-form">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="action" value="start">
@@ -28,8 +29,12 @@
         <input type="hidden" name="action" value="stop">
         <button type="submit" class="btn btn-danger btn-sm">Stop</button>
       </form>
+      {% endif %}
+      <form method="post" action="/sites/{{ site.id }}/delete" class="inline-form" onsubmit="return confirm('Remove site {{ site.name }} (port {{ site.port }})? Files in ~/sites/{{ site.name }} stay on disk.');">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn btn-danger btn-sm">Remove Site</button>
+      </form>
     </div>
-    {% endif %}
   </div>
 </div>
 
@@ -38,6 +43,18 @@
     <h3>Runtime Configuration</h3>
     <form method="post" action="/sites/{{ site.id }}/config">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="form-row">
+        <label for="port">Assigned Port (range <code>{{ settings.port_range_start }}–{{ settings.port_range_end }}</code>)</label>
+        {% if selectable_ports|length <= 200 %}
+          <select id="port" name="port">
+            {% for p in selectable_ports %}
+              <option value="{{ p }}" {% if p == site.port %}selected{% endif %}>{{ p }}{% if p == site.port %} (current){% endif %}</option>
+            {% endfor %}
+          </select>
+        {% else %}
+          <input id="port" name="port" type="number" min="{{ settings.port_range_start }}" max="{{ settings.port_range_end }}" value="{{ site.port }}" required>
+        {% endif %}
+      </div>
       <div class="form-row">
         <label for="mode">Serving Mode</label>
         <select id="mode" name="mode" onchange="toggleModeFields()">

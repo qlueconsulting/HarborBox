@@ -65,6 +65,20 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("list", help="List your assigned sites and ports")
+    sub.add_parser("ports", help="Show available ports in the configured range")
+
+    p_create = sub.add_parser("create", help="Create and configure a new site")
+    p_create.add_argument("name", help="Site name (folder under ~/sites/<name>)")
+    p_create.add_argument("--port", type=int, default=None, help="Port to assign (defaults to next free)")
+    p_create.add_argument("--mode", choices=["static", "app"], default="static", help="Serving mode (default: static)")
+    p_create.add_argument("--cmd", dest="start_command", default="", help="Start command (required if mode=app)")
+    p_create.add_argument("--static-dir", dest="static_dir", default="public", help="Static directory relative to site root")
+    p_create.add_argument("--work-dir", dest="work_dir", default=".", help="Working directory relative to site root")
+    p_create.add_argument("--spa", dest="spa_fallback", action="store_true", help="Enable SPA index.html fallback")
+    p_create.add_argument("--no-auto-start", dest="auto_start", action="store_false", default=True, help="Disable auto-start on boot")
+
+    p_delete = sub.add_parser("delete", help="Remove a site binding and release its port (keeps files on disk)")
+    p_delete.add_argument("name", help="Site name")
 
     for act in ("status", "start", "stop", "restart"):
         p = sub.add_parser(act, help=f"{act.capitalize()} a site")
@@ -76,8 +90,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_logs.add_argument("--stream", choices=["both", "stdout", "stderr"], default="both")
     p_logs.add_argument("-f", "--follow", action="store_true", help="Poll for new log lines")
 
-    p_cfg = sub.add_parser("config", help="Update site mode, start command, or directories")
+    p_cfg = sub.add_parser("config", help="Update site port, mode, start command, or directories")
     p_cfg.add_argument("name", help="Site name")
+    p_cfg.add_argument("--port", type=int, default=None, help="Reassign site port")
     p_cfg.add_argument("--mode", choices=["static", "app"], help="Serving mode")
     p_cfg.add_argument("--cmd", dest="start_command", help="Start command (for app mode)")
     p_cfg.add_argument("--static-dir", dest="static_dir", help="Static directory relative to site root")
@@ -121,6 +136,40 @@ def run_cli(argv: list[str] | None = None, client: CliClient | None = None) -> i
         for s in sites:
             st = s.get("status", {})
             print(f"{s['name']:<18} {s['port']:<7} {s['mode']:<8} {st.get('state', '?'):<12} {st.get('detail', '')}")
+        return 0
+
+    if args.command == "ports":
+        data = cli.request("GET", "/api/v1/ports")
+        avail = data.get("available_ports", [])
+        print(
+            f"Range:     {data['port_range_start']}-{data['port_range_end']} "
+            f"({data['available_count']}/{data['total_count']} free)"
+        )
+        print("Available: " + (", ".join(str(p) for p in avail) if avail else "(none)"))
+        return 0
+
+    if args.command == "create":
+        payload: dict = {
+            "name": args.name,
+            "mode": args.mode,
+            "start_command": args.start_command,
+            "static_dir": args.static_dir,
+            "work_dir": args.work_dir,
+            "spa_fallback": args.spa_fallback,
+            "auto_start": args.auto_start,
+        }
+        if args.port is not None:
+            payload["port"] = args.port
+        created = cli.request("POST", "/api/v1/sites", body=payload)
+        print(
+            f"Created {created['name']}: port={created['port']} mode={created['mode']} "
+            f"dir=~/sites/{created['name']}"
+        )
+        return 0
+
+    if args.command == "delete":
+        res = cli.request("DELETE", f"/api/v1/sites/{urllib.parse.quote(args.name)}")
+        print(f"Removed site {res.get('site', args.name)} (released port {res.get('port', '?')}; files on disk preserved).")
         return 0
 
     if args.command == "status":
@@ -180,12 +229,12 @@ def run_cli(argv: list[str] | None = None, client: CliClient | None = None) -> i
 
     if args.command == "config":
         payload: dict = {}
-        for field in ("mode", "start_command", "static_dir", "work_dir", "spa_fallback", "auto_start"):
+        for field in ("port", "mode", "start_command", "static_dir", "work_dir", "spa_fallback", "auto_start"):
             val = getattr(args, field)
             if val is not None:
                 payload[field] = val
         if not payload:
-            print("No config flags provided. Use --mode, --cmd, --static-dir, --work-dir, --spa, etc.", file=sys.stderr)
+            print("No config flags provided. Use --port, --mode, --cmd, --static-dir, --work-dir, --spa, etc.", file=sys.stderr)
             return 2
         updated = cli.request("PATCH", f"/api/v1/sites/{urllib.parse.quote(args.name)}/config", body=payload)
         print(f"Updated {updated['name']}: mode={updated['mode']} port={updated['port']} status={updated.get('status', {}).get('state', '?')}")

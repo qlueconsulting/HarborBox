@@ -60,7 +60,7 @@ sftp -i {{ generated_key.filename }} -P {{ settings.ssh_port }} {{ generated_key
 <div class="grid-2">
   <div class="card">
     <h2>Create User</h2>
-    <p class="muted">Creates a Web UI account and a matching Linux SSH/SFTP user (<code>/home/&lt;username&gt;</code>).</p>
+    <p class="muted">Creates a Web UI account and a matching Linux SSH/SFTP user (<code>/home/&lt;username&gt;</code>). Once created, the user can sign in and set up their own websites and ports.</p>
     <form method="post" action="/admin/users/create">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <div class="grid-2">

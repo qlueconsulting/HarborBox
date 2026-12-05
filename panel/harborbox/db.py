@@ -262,13 +262,20 @@ class Database:
             ).fetchone()
             return _row_to_dict(row)
 
-    def next_available_port(self) -> int:
+    def available_ports(self) -> list[int]:
         with self.connect() as conn:
             rows = conn.execute("SELECT port FROM sites").fetchall()
             used = {int(r["port"]) for r in rows}
-        for port in range(self.settings.port_range_start, self.settings.port_range_end + 1):
-            if port not in used:
-                return port
+        return [
+            port
+            for port in range(self.settings.port_range_start, self.settings.port_range_end + 1)
+            if port not in used
+        ]
+
+    def next_available_port(self) -> int:
+        avail = self.available_ports()
+        if avail:
+            return avail[0]
         raise ValidationError(
             f"All ports in range {self.settings.port_range_start}-{self.settings.port_range_end} are assigned."
         )
@@ -331,27 +338,51 @@ class Database:
         work_dir: str,
         spa_fallback: bool,
         auto_start: bool,
+        port: int | None = None,
     ) -> dict:
         if mode not in {"static", "app"}:
             raise ValidationError("Mode must be 'static' or 'app'.")
         with self.connect() as conn:
-            conn.execute(
-                """
-                UPDATE sites
-                SET mode = ?, start_command = ?, static_dir = ?, work_dir = ?,
-                    spa_fallback = ?, auto_start = ?
-                WHERE id = ?
-                """,
-                (
-                    mode,
-                    start_command,
-                    static_dir,
-                    work_dir,
-                    1 if spa_fallback else 0,
-                    1 if auto_start else 0,
-                    site_id,
-                ),
-            )
+            try:
+                if port is not None:
+                    conn.execute(
+                        """
+                        UPDATE sites
+                        SET mode = ?, start_command = ?, static_dir = ?, work_dir = ?,
+                            spa_fallback = ?, auto_start = ?, port = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            mode,
+                            start_command,
+                            static_dir,
+                            work_dir,
+                            1 if spa_fallback else 0,
+                            1 if auto_start else 0,
+                            port,
+                            site_id,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE sites
+                        SET mode = ?, start_command = ?, static_dir = ?, work_dir = ?,
+                            spa_fallback = ?, auto_start = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            mode,
+                            start_command,
+                            static_dir,
+                            work_dir,
+                            1 if spa_fallback else 0,
+                            1 if auto_start else 0,
+                            site_id,
+                        ),
+                    )
+            except sqlite3.IntegrityError as exc:
+                raise ValidationError(f"Port {port} is already in use.") from exc
         site = self.get_site_by_id(site_id)
         assert site is not None
         return site

@@ -10,12 +10,12 @@ Every site is served over plain HTTP on its assigned port so your **OPNsense rev
 
 - **Web Control Panel (`:8000`)** — FastAPI + SQLite Admin & User self-service UI:
   - **Admins**: create/delete users, reset passwords, manage SSH keys, assign multiple sites/ports per user, move ports, view OPNsense backend table.
-  - **Users**: view assigned sites & ports, switch between `static` and `app` mode, configure start commands & env vars, start/stop/restart apps, view stdout/stderr logs, manage SSH public keys, and change their password.
+  - **Users**: create/manage multiple sites and choose or reassign ports from the available pool, switch between `static` and `app` mode, configure start commands & env vars, start/stop/restart apps, view stdout/stderr logs, manage SSH public keys, and change their password.
 - **OpenSSH + SFTP (`:2222` on host → `:22`)** — Per-user Linux accounts (`/home/<user>`) with password + public-key login, SFTP, SCP, rsync, Git-over-SSH, and VS Code Remote-SSH support.
 - **Caddy v2** — Serves all `static` sites on their assigned ports (`auto_https off`), with optional SPA fallback (`try_files {path} /index.html`).
 - **Supervisord + `harborbox-launch`** — Runs each `app` site under its owning Linux user with crash auto-restart, clean process-group teardown, `.env` support, and automatic `PORT` injection.
 - **Runtimes Included** — Node.js 22 LTS (`npm`, `pnpm`), Python 3 (`pip`, `venv`, `uv`), `git`, `rsync`, `sqlite3`, and `build-essential`.
-- **`site` CLI** — Pre-installed in `/usr/local/bin/site` so SSH users can run `site list`, `site status`, `site config`, `site restart`, `site logs`, and `site env` without `sudo`.
+- **`site` CLI** — Pre-installed in `/usr/local/bin/site` so SSH users can run `site ports`, `site create`, `site list`, `site status`, `site config` (including `--port`), `site restart`, `site logs`, `site env`, and `site delete` without `sudo`.
 
 ---
 

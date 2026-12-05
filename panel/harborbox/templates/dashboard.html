@@ -24,7 +24,13 @@
 
 <div class="card">
   <div style="display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap;">
-    <h2 style="margin:0;">My Websites &amp; Apps</h2>
+    <div>
+      <h2 style="margin:0;">My Websites &amp; Apps</h2>
+      <div class="muted" style="margin-top:0.2rem;">
+        Available ports: <code>{{ available_ports|length }} / {{ total_ports }}</code>
+        (range <code>{{ settings.port_range_start }}–{{ settings.port_range_end }}</code>)
+      </div>
+    </div>
     <a href="/account" class="btn btn-secondary btn-sm">Manage SSH Keys &amp; Password</a>
   </div>
   {% if my_sites %}
@@ -48,7 +54,13 @@
         <td><span class="badge badge-{{ s.status.state|lower }}">{{ s.status.state }}</span></td>
         <td><code>~/sites/{{ s.name }}</code></td>
         <td>
-          <a href="/sites/{{ s.id }}" class="btn btn-sm">Manage</a>
+          <div style="display:flex;gap:0.45rem;flex-wrap:wrap;align-items:center;">
+            <a href="/sites/{{ s.id }}" class="btn btn-sm">Manage</a>
+            <form method="post" action="/sites/{{ s.id }}/delete" class="inline-form" onsubmit="return confirm('Remove site {{ s.name }} (port {{ s.port }})? Files in ~/sites/{{ s.name }} stay on disk.');">
+              <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+              <button type="submit" class="btn btn-danger btn-sm">Remove</button>
+            </form>
+          </div>
         </td>
       </tr>
       {% endfor %}
@@ -56,14 +68,82 @@
   </table>
   {% else %}
     <p class="muted" style="margin-top:0.75rem;">
-      No sites have been assigned to your account yet.
-      {% if current_user.role == 'admin' %}
-        Go to <a href="/admin/sites">Sites &amp; Ports</a> to assign one.
-      {% else %}
-        Ask an administrator to assign a site and port to your account.
-      {% endif %}
+      You haven't configured any sites yet. Use the <strong>Create New Site</strong> form below to set up a site name, port, and runtime configuration.
     </p>
   {% endif %}
+</div>
+
+<div class="card">
+  <h2>Create New Site</h2>
+  <p class="muted">
+    Create one or more sites under <code>~/sites/&lt;site-name&gt;/</code> and choose an available port in
+    <code>{{ settings.port_range_start }}–{{ settings.port_range_end }}</code>.
+  </p>
+  {% if not available_ports %}
+    <div class="flash flash-err">
+      All ports in range <code>{{ settings.port_range_start }}–{{ settings.port_range_end }}</code> are currently assigned. Remove an unused site or ask an administrator to expand the port range.
+    </div>
+  {% endif %}
+  <form method="post" action="/sites/create">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="auto_start_present" value="1">
+    <div class="grid-2">
+      <div class="form-row">
+        <label for="create_name">Site Name (folder under <code>~/sites/&lt;name&gt;</code>)</label>
+        <input id="create_name" name="name" type="text" placeholder="my-site" required>
+      </div>
+      <div class="form-row">
+        <label for="create_port">Assigned Port</label>
+        {% if available_ports and available_ports|length <= 200 %}
+          <select id="create_port" name="port">
+            <option value="">Auto (next free: {{ suggested_port }})</option>
+            {% for p in available_ports %}
+              <option value="{{ p }}">{{ p }}</option>
+            {% endfor %}
+          </select>
+        {% else %}
+          <input id="create_port" name="port" type="number" min="{{ settings.port_range_start }}" max="{{ settings.port_range_end }}" value="{{ suggested_port or '' }}" placeholder="{{ suggested_port or 'None available' }}" {% if not available_ports %}disabled{% endif %}>
+        {% endif %}
+      </div>
+      <div class="form-row">
+        <label for="create_mode">Serving Mode</label>
+        <select id="create_mode" name="mode" onchange="toggleCreateModeFields()">
+          <option value="static" selected>Static Website (Caddy)</option>
+          <option value="app">Dynamic App (Node.js / Python / Custom)</option>
+        </select>
+      </div>
+    </div>
+
+    <div id="create-static-fields">
+      <div class="form-row">
+        <label for="create_static_dir">Static Directory (relative to <code>~/sites/&lt;name&gt;</code>)</label>
+        <input id="create_static_dir" name="static_dir" type="text" value="public">
+      </div>
+      <div class="checkbox-row">
+        <input id="create_spa_fallback" name="spa_fallback" type="checkbox">
+        <label for="create_spa_fallback">SPA fallback (route unknown paths to <code>/index.html</code>)</label>
+      </div>
+    </div>
+
+    <div id="create-app-fields" style="display:none;">
+      <div class="grid-2">
+        <div class="form-row">
+          <label for="create_work_dir">Working Directory (relative to <code>~/sites/&lt;name&gt;</code>)</label>
+          <input id="create_work_dir" name="work_dir" type="text" value=".">
+        </div>
+        <div class="form-row">
+          <label for="create_start_command">Start Command (must listen on <code>0.0.0.0:$PORT</code>)</label>
+          <input id="create_start_command" name="start_command" type="text" placeholder="e.g. node server.js  or  uvicorn main:app --host 0.0.0.0 --port $PORT">
+        </div>
+      </div>
+      <div class="checkbox-row">
+        <input id="create_auto_start" name="auto_start" type="checkbox" checked>
+        <label for="create_auto_start">Auto-start when container boots</label>
+      </div>
+    </div>
+
+    <button type="submit" class="btn" {% if not available_ports %}disabled{% endif %}>Create Site</button>
+  </form>
 </div>
 
 <div class="card">
@@ -72,7 +152,7 @@
   <pre>SSH:   ssh -p {{ settings.ssh_port }} {{ current_user.username }}@{{ host_display }}
 SFTP:  sftp -P {{ settings.ssh_port }} {{ current_user.username }}@{{ host_display }}
 Sites: ~/sites/&lt;site-name&gt;/
-CLI:   site list | site status &lt;name&gt; | site restart &lt;name&gt; | site logs &lt;name&gt;</pre>
+CLI:   site ports | site create &lt;name&gt; [--port &lt;port&gt;] | site list | site status &lt;name&gt; | site restart &lt;name&gt; | site logs &lt;name&gt; | site delete &lt;name&gt;</pre>
 </div>
 
 {% if current_user.role == 'admin' and all_sites %}
@@ -107,4 +187,14 @@ CLI:   site list | site status &lt;name&gt; | site restart &lt;name&gt; | site l
   </table>
 </div>
 {% endif %}
+<script>
+function toggleCreateModeFields() {
+  const modeEl = document.getElementById('create_mode');
+  if (!modeEl) return;
+  const mode = modeEl.value;
+  document.getElementById('create-static-fields').style.display = mode === 'static' ? 'block' : 'none';
+  document.getElementById('create-app-fields').style.display = mode === 'app' ? 'block' : 'none';
+}
+toggleCreateModeFields();
+</script>
 {% endblock %}

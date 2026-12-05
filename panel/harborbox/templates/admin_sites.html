@@ -24,7 +24,12 @@
       </div>
       <div class="form-row">
         <label for="port">Assigned Port (leave blank for next free: {{ suggested_port or "none" }})</label>
-        <input id="port" name="port" type="number" min="{{ settings.port_range_start }}" max="{{ settings.port_range_end }}" value="{{ suggested_port or '' }}">
+        <input id="port" name="port" type="number" min="{{ settings.port_range_start }}" max="{{ settings.port_range_end }}" value="{{ suggested_port or '' }}" list="free-ports">
+        <datalist id="free-ports">
+          {% for p in available_ports %}
+            <option value="{{ p }}">
+          {% endfor %}
+        </datalist>
       </div>
       <div class="form-row">
         <label for="mode">Initial Mode</label>

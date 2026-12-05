@@ -44,7 +44,19 @@ SESSION_COOKIE_NAME = "harborbox_session"
 FLASH_COOKIE_NAME = "harborbox_flash"
 
 
+class SiteCreatePayload(BaseModel):
+    name: str
+    port: int | None = None
+    mode: str = "static"
+    start_command: str = ""
+    static_dir: str = "public"
+    work_dir: str = "."
+    spa_fallback: bool = False
+    auto_start: bool = True
+
+
 class SiteConfigPatch(BaseModel):
+    port: int | None = None
     mode: str | None = None
     start_command: str | None = None
     static_dir: str | None = None
@@ -171,6 +183,51 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
             enriched.append(item)
         return enriched
 
+    def _create_site_for_owner(
+        owner_id: int,
+        name: str,
+        port_raw: int | str | None,
+        mode: str,
+        start_command: str,
+        static_dir: str,
+        work_dir: str,
+        spa_fallback: bool,
+        auto_start: bool,
+    ) -> dict:
+        clean_name = validate_site_name(name)
+        clean_mode = (mode or "static").strip().lower()
+        if clean_mode not in {"static", "app"}:
+            raise ValidationError("Mode must be 'static' or 'app'.")
+        if isinstance(port_raw, str):
+            stripped = port_raw.strip()
+            assigned_port = validate_port(stripped, cfg) if stripped else db.next_available_port()
+        elif port_raw is not None:
+            assigned_port = validate_port(port_raw, cfg)
+        else:
+            assigned_port = db.next_available_port()
+        clean_cmd = validate_start_command(start_command, clean_mode)
+        clean_static = validate_rel_subpath(static_dir, "static_dir", default="public")
+        clean_work = validate_rel_subpath(work_dir, "work_dir", default=".")
+        site = db.create_site(
+            user_id=owner_id,
+            name=clean_name,
+            port=assigned_port,
+            mode=clean_mode,
+            start_command=clean_cmd,
+            static_dir=clean_static,
+            work_dir=clean_work,
+            spa_fallback=spa_fallback,
+            auto_start=auto_start,
+        )
+        sys_mgr.apply_site_change(db, site, prev_mode=None, restart_if_running=True)
+        return site
+
+    def _delete_site_and_cleanup(site: dict) -> None:
+        sys_mgr.remove_site_runtime(db, site)
+        db.delete_site(int(site["id"]))
+        sys_mgr.write_caddyfile(db)
+        sys_mgr.reload_caddy()
+
     # ---- Health ----
 
     @app.get("/healthz")
@@ -228,8 +285,10 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
         my_sites = _enrich_sites(db.list_sites(user_id=int(user["id"])))
         all_sites = _enrich_sites(db.list_sites()) if user["role"] == "admin" else []
         users = db.list_users() if user["role"] == "admin" else []
+        available_ports = db.available_ports()
+        suggested_port = available_ports[0] if available_ports else None
         total_ports = cfg.port_range_end - cfg.port_range_start + 1
-        used_ports = len(db.list_sites())
+        used_ports = total_ports - len(available_ports)
         return _render(
             request,
             "dashboard.html",
@@ -237,12 +296,47 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
                 "my_sites": my_sites,
                 "all_sites": all_sites,
                 "users": users,
+                "available_ports": available_ports,
+                "suggested_port": suggested_port,
                 "total_ports": total_ports,
                 "used_ports": used_ports,
             },
         )
 
     # ---- Site Detail & Actions ----
+
+    @app.post("/sites/create")
+    def user_create_site(
+        request: Request,
+        csrf_token: str = Form(""),
+        name: str = Form(...),
+        port: str = Form(""),
+        mode: str = Form("static"),
+        start_command: str = Form(""),
+        static_dir: str = Form("public"),
+        work_dir: str = Form("."),
+        spa_fallback: str | None = Form(None),
+        auto_start: str | None = Form(None),
+        auto_start_present: str = Form(""),
+    ):
+        user, nonce = _require_web_user(request)
+        _verify_csrf(nonce, csrf_token)
+        auto_start_val = (auto_start is not None) if auto_start_present else True
+        try:
+            site = _create_site_for_owner(
+                owner_id=int(user["id"]),
+                name=name,
+                port_raw=port,
+                mode=mode,
+                start_command=start_command,
+                static_dir=static_dir,
+                work_dir=work_dir,
+                spa_fallback=spa_fallback is not None,
+                auto_start=auto_start_val,
+            )
+        except ValidationError as exc:
+            return _redirect("/", str(exc), flash_kind="err")
+        return _redirect(f"/sites/{site['id']}", f"Created site '{site['name']}' on port {site['port']}.")
 
     @app.get("/sites/{site_id}", response_class=HTMLResponse)
     def site_detail(request: Request, site_id: int):
@@ -255,6 +349,8 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
 
         site_status = sys_mgr.site_status(site)
         logs = sys_mgr.read_site_logs(site, stream="both", lines=150)
+        free_ports = db.available_ports()
+        selectable_ports = sorted({int(site["port"]), *free_ports})
         return _render(
             request,
             "site_detail.html",
@@ -263,6 +359,8 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
                 "site_status": site_status,
                 "logs": logs,
                 "program_name": sys_mgr.program_name(site["username"], site["name"]),
+                "available_ports": free_ports,
+                "selectable_ports": selectable_ports,
             },
         )
 
@@ -271,6 +369,7 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
         request: Request,
         site_id: int,
         csrf_token: str = Form(""),
+        port: str | None = Form(None),
         mode: str = Form(...),
         start_command: str = Form(""),
         static_dir: str = Form("public"),
@@ -287,6 +386,7 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
             raise HTTPException(status_code=403, detail="You do not own this site.")
 
         try:
+            new_port = validate_port(port.strip(), cfg) if (port is not None and port.strip() != "") else None
             clean_mode = mode.strip().lower()
             if clean_mode not in {"static", "app"}:
                 raise ValidationError("Mode must be 'static' or 'app'.")
@@ -302,11 +402,25 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
                 work_dir=clean_work,
                 spa_fallback=spa_fallback is not None,
                 auto_start=auto_start is not None,
+                port=new_port,
             )
             sys_mgr.apply_site_change(db, updated, prev_mode=prev_mode, restart_if_running=True)
         except ValidationError as exc:
             return _redirect(f"/sites/{site_id}", str(exc), flash_kind="err")
         return _redirect(f"/sites/{site_id}", f"Updated configuration for '{site['name']}'.")
+
+    @app.post("/sites/{site_id}/delete")
+    def site_delete(request: Request, site_id: int, csrf_token: str = Form("")):
+        user, nonce = _require_web_user(request)
+        _verify_csrf(nonce, csrf_token)
+        site = db.get_site_by_id(site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found.")
+        if not _can_access_site(user, site):
+            raise HTTPException(status_code=403, detail="You do not own this site.")
+
+        _delete_site_and_cleanup(site)
+        return _redirect("/", f"Removed site '{site['name']}' (port {site['port']}). User files on disk were preserved.")
 
     @app.post("/sites/{site_id}/action")
     def site_action(
@@ -663,16 +777,15 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
         _require_admin_user(request)
         sites = _enrich_sites(db.list_sites())
         users = db.list_users()
-        try:
-            suggested_port = db.next_available_port()
-        except ValidationError:
-            suggested_port = None
+        available_ports = db.available_ports()
+        suggested_port = available_ports[0] if available_ports else None
         return _render(
             request,
             "admin_sites.html",
             {
                 "sites": sites,
                 "users": users,
+                "available_ports": available_ports,
                 "suggested_port": suggested_port,
             },
         )
@@ -696,28 +809,20 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
         if not owner:
             return _redirect("/admin/sites", "Selected user does not exist.", flash_kind="err")
         try:
-            clean_name = validate_site_name(name)
-            clean_mode = mode.strip().lower()
-            if clean_mode not in {"static", "app"}:
-                raise ValidationError("Mode must be 'static' or 'app'.")
-            assigned_port = validate_port(int(port), cfg) if port.strip() else db.next_available_port()
-            clean_cmd = validate_start_command(start_command, clean_mode)
-            clean_static = validate_rel_subpath(static_dir, "static_dir", default="public")
-            clean_work = validate_rel_subpath(work_dir, "work_dir", default=".")
-            site = db.create_site(
-                user_id=user_id,
-                name=clean_name,
-                port=assigned_port,
-                mode=clean_mode,
-                start_command=clean_cmd,
-                static_dir=clean_static,
-                work_dir=clean_work,
+            site = _create_site_for_owner(
+                owner_id=user_id,
+                name=name,
+                port_raw=port,
+                mode=mode,
+                start_command=start_command,
+                static_dir=static_dir,
+                work_dir=work_dir,
                 spa_fallback=spa_fallback is not None,
+                auto_start=True,
             )
-            sys_mgr.apply_site_change(db, site, prev_mode=None, restart_if_running=True)
         except (ValidationError, ValueError) as exc:
             return _redirect("/admin/sites", str(exc), flash_kind="err")
-        return _redirect("/admin/sites", f"Created site '{clean_name}' for '{owner['username']}' on port {site['port']}.")
+        return _redirect("/admin/sites", f"Created site '{site['name']}' for '{owner['username']}' on port {site['port']}.")
 
     @app.post("/admin/sites/{site_id}/port")
     def admin_update_site_port(
@@ -746,10 +851,7 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
         site = db.get_site_by_id(site_id)
         if not site:
             return _redirect("/admin/sites", "Site not found.", flash_kind="err")
-        sys_mgr.remove_site_runtime(db, site)
-        db.delete_site(site_id)
-        sys_mgr.write_caddyfile(db)
-        sys_mgr.reload_caddy()
+        _delete_site_and_cleanup(site)
         return _redirect("/admin/sites", f"Removed site '{site['name']}' (port {site['port']}). User files on disk were preserved.")
 
     # ---- Admin: OPNsense Reverse Proxy Guide ----
@@ -762,10 +864,41 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
 
     # ---- Bearer JSON API v1 (for `site` CLI) ----
 
+    @app.get("/api/v1/ports")
+    def api_list_ports(user: dict = Depends(_require_bearer_user)):
+        avail = db.available_ports()
+        total = cfg.port_range_end - cfg.port_range_start + 1
+        return {
+            "port_range_start": cfg.port_range_start,
+            "port_range_end": cfg.port_range_end,
+            "available_ports": avail,
+            "available_count": len(avail),
+            "total_count": total,
+        }
+
     @app.get("/api/v1/sites")
     def api_list_sites(user: dict = Depends(_require_bearer_user)):
         sites = _enrich_sites(db.list_sites(user_id=int(user["id"])))
         return {"username": user["username"], "sites": sites}
+
+    @app.post("/api/v1/sites", status_code=status.HTTP_201_CREATED)
+    def api_create_site(payload: SiteCreatePayload, user: dict = Depends(_require_bearer_user)):
+        try:
+            site = _create_site_for_owner(
+                owner_id=int(user["id"]),
+                name=payload.name,
+                port_raw=payload.port,
+                mode=payload.mode,
+                start_command=payload.start_command,
+                static_dir=payload.static_dir,
+                work_dir=payload.work_dir,
+                spa_fallback=payload.spa_fallback,
+                auto_start=payload.auto_start,
+            )
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        site["status"] = sys_mgr.site_status(site)
+        return site
 
     @app.get("/api/v1/sites/{name}")
     def api_get_site(name: str, user: dict = Depends(_require_bearer_user)):
@@ -774,6 +907,14 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
             raise HTTPException(status_code=404, detail=f"Site '{name}' not found.")
         site["status"] = sys_mgr.site_status(site)
         return site
+
+    @app.delete("/api/v1/sites/{name}")
+    def api_delete_site(name: str, user: dict = Depends(_require_bearer_user)):
+        site = db.get_site_by_user_and_name(int(user["id"]), name.strip().lower())
+        if not site:
+            raise HTTPException(status_code=404, detail=f"Site '{name}' not found.")
+        _delete_site_and_cleanup(site)
+        return {"deleted": True, "site": site["name"], "port": site["port"]}
 
     @app.post("/api/v1/sites/{name}/{action}")
     def api_site_action(name: str, action: str, user: dict = Depends(_require_bearer_user)):
@@ -796,6 +937,7 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
         if not site:
             raise HTTPException(status_code=404, detail=f"Site '{name}' not found.")
         try:
+            new_port = validate_port(payload.port, cfg) if payload.port is not None else None
             new_mode = (payload.mode if payload.mode is not None else site["mode"]).strip().lower()
             if new_mode not in {"static", "app"}:
                 raise ValidationError("Mode must be 'static' or 'app'.")
@@ -823,6 +965,7 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
                 work_dir=new_work,
                 spa_fallback=new_spa,
                 auto_start=new_auto,
+                port=new_port,
             )
             sys_mgr.apply_site_change(db, updated, prev_mode=prev_mode, restart_if_running=True)
         except ValidationError as exc:

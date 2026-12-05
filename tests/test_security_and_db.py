@@ -107,6 +107,58 @@ def test_db_users_sites_and_port_allocation(settings):
     with pytest.raises(ValidationError):
         db.create_site(user_id=u1["id"], name="blog")
 
+    # available_ports reflects remaining free ports
+    avail = db.available_ports()
+    assert avail == list(range(8103, 8111))
+
+    # Moving port via update_site_config (and keeping same port)
+    moved = db.update_site_config(
+        s1["id"],
+        mode="static",
+        start_command="",
+        static_dir="public",
+        work_dir=".",
+        spa_fallback=False,
+        auto_start=True,
+        port=8105,
+    )
+    assert moved["port"] == 8105
+    assert 8100 in db.available_ports()
+    assert 8105 not in db.available_ports()
+
+    same_port = db.update_site_config(
+        s1["id"],
+        mode="static",
+        start_command="",
+        static_dir="dist",
+        work_dir=".",
+        spa_fallback=True,
+        auto_start=True,
+        port=8105,
+    )
+    assert same_port["port"] == 8105
+    assert same_port["static_dir"] == "dist"
+
+    # Reject moving to a port already used by another site
+    with pytest.raises(ValidationError):
+        db.update_site_config(
+            s1["id"],
+            mode="static",
+            start_command="",
+            static_dir="dist",
+            work_dir=".",
+            spa_fallback=True,
+            auto_start=True,
+            port=8101,
+        )
+
+    # Port exhaustion raises ValidationError
+    for idx, free_port in enumerate(db.available_ports()):
+        db.create_site(user_id=u2["id"], name=f"extra-{idx}", port=free_port)
+    assert db.available_ports() == []
+    with pytest.raises(ValidationError):
+        db.next_available_port()
+
 
 def test_ssh_keypair_generation():
     ed = generate_ssh_keypair("ed25519", comment="alice@harborbox")

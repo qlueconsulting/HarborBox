@@ -288,3 +288,257 @@ def test_admin_ssh_key_generator_and_delete(app, settings):
     assert "Removed SSH key" in del_res.text
     assert app.state.db.list_ssh_keys_for_user(bob["id"]) == []
     assert auth_keys_path.read_text(encoding="utf-8").strip() == ""
+
+
+def test_user_self_service_sites_and_ports(app, settings):
+    import json
+
+    admin_client = TestClient(app)
+    res = admin_client.post(
+        "/login",
+        data={"username": "admin", "password": "AdminPassword123!"},
+        follow_redirects=True,
+    )
+    assert res.status_code == 200
+
+    users_page = admin_client.get("/admin/users")
+    admin_csrf = _extract_csrf(users_page.text)
+
+    # Admin creates alice with initial SSH key and NO pre-created sites, plus bob
+    for uname, key_comment in (("alice", "alice@laptop"), ("bob", "bob@laptop")):
+        r = admin_client.post(
+            "/admin/users/create",
+            data={
+                "csrf_token": admin_csrf,
+                "username": uname,
+                "role": "user",
+                "password": f"{uname.capitalize()}Pass123!",
+                "ssh_public_key": f"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl {key_comment}",
+            },
+            follow_redirects=True,
+        )
+        assert r.status_code == 200
+
+    alice = app.state.db.get_user_by_username("alice")
+    bob = app.state.db.get_user_by_username("bob")
+    assert alice is not None and bob is not None
+    assert app.state.db.list_sites(user_id=alice["id"]) == []
+
+    # Alice logs in and sees Create New Site form and available ports
+    alice_client = TestClient(app)
+    r = alice_client.post(
+        "/login",
+        data={"username": "alice", "password": "AlicePass123!"},
+        follow_redirects=True,
+    )
+    assert r.status_code == 200
+    assert "Create New Site" in r.text
+    assert "Available ports:" in r.text
+    alice_csrf = _extract_csrf(r.text)
+
+    # Bad CSRF on /sites/create -> 403
+    assert (
+        alice_client.post(
+            "/sites/create",
+            data={"csrf_token": "tampered", "name": "nope", "mode": "static"},
+        ).status_code
+        == 403
+    )
+
+    # Alice creates first site on explicit port 8103 (static with SPA)
+    r_site1 = alice_client.post(
+        "/sites/create",
+        data={
+            "csrf_token": alice_csrf,
+            "auto_start_present": "1",
+            "name": "docs",
+            "port": "8103",
+            "mode": "static",
+            "static_dir": "public",
+            "spa_fallback": "on",
+        },
+        follow_redirects=True,
+    )
+    assert r_site1.status_code == 200
+    assert "Assigned Port: <code>8103</code>" in r_site1.text
+    caddy_text = settings.caddy_file.read_text(encoding="utf-8")
+    assert ":8103 {" in caddy_text
+    assert "try_files {path} /index.html" in caddy_text
+
+    # Alice creates second site with auto-assigned port (8100) in app mode
+    r_site2 = alice_client.post(
+        "/sites/create",
+        data={
+            "csrf_token": alice_csrf,
+            "auto_start_present": "1",
+            "name": "backend",
+            "port": "",
+            "mode": "app",
+            "work_dir": ".",
+            "start_command": "node server.js",
+            "auto_start": "on",
+        },
+        follow_redirects=True,
+    )
+    assert r_site2.status_code == 200
+    assert "Assigned Port: <code>8100</code>" in r_site2.text
+
+    alice_sites = {s["name"]: s for s in app.state.db.list_sites(user_id=alice["id"])}
+    assert set(alice_sites.keys()) == {"docs", "backend"}
+    docs_site = alice_sites["docs"]
+    backend_site = alice_sites["backend"]
+    assert (settings.supervisor_dir / f"site_{backend_site['id']}.conf").is_file()
+    env_payload = json.loads((settings.env_dir / f"site_{backend_site['id']}.json").read_text(encoding="utf-8"))
+    assert env_payload["env"]["PORT"] == "8100"
+
+    # Alice moves 'docs' from 8103 -> 8107 via /sites/{id}/config
+    docs_detail = alice_client.get(f"/sites/{docs_site['id']}")
+    assert docs_detail.status_code == 200
+    docs_csrf = _extract_csrf(docs_detail.text)
+    r_move = alice_client.post(
+        f"/sites/{docs_site['id']}/config",
+        data={
+            "csrf_token": docs_csrf,
+            "port": "8107",
+            "mode": "static",
+            "static_dir": "public",
+            "work_dir": ".",
+            "spa_fallback": "on",
+        },
+        follow_redirects=True,
+    )
+    assert r_move.status_code == 200
+    assert "Assigned Port: <code>8107</code>" in r_move.text
+    caddy_text = settings.caddy_file.read_text(encoding="utf-8")
+    assert ":8107 {" in caddy_text
+    assert ":8103 {" not in caddy_text
+    assert 8103 in app.state.db.available_ports()
+
+    # Bob logs in; creates a site on 8105 and cannot steal Alice's ports or edit/delete Alice's sites
+    bob_client = TestClient(app)
+    bob_dash = bob_client.post(
+        "/login",
+        data={"username": "bob", "password": "BobPass123!"},
+        follow_redirects=True,
+    )
+    assert bob_dash.status_code == 200
+    assert "docs" not in bob_dash.text
+    bob_csrf = _extract_csrf(bob_dash.text)
+
+    # Bob cannot access admin pages
+    assert bob_client.get("/admin/users").status_code == 403
+    assert bob_client.get("/admin/sites").status_code == 403
+
+    # Bob cannot create a site on Alice's port 8100
+    r_clash = bob_client.post(
+        "/sites/create",
+        data={"csrf_token": bob_csrf, "name": "bobsite", "port": "8100", "mode": "static"},
+        follow_redirects=True,
+    )
+    assert r_clash.status_code == 200
+    assert "already assigned" in r_clash.text
+
+    # Bob cannot create a site on an out-of-range port
+    r_oor = bob_client.post(
+        "/sites/create",
+        data={"csrf_token": bob_csrf, "name": "bobsite", "port": "9999", "mode": "static"},
+        follow_redirects=True,
+    )
+    assert r_oor.status_code == 200
+    assert "outside the configured range" in r_oor.text
+
+    # Bob creates his own site on 8105
+    r_bob_site = bob_client.post(
+        "/sites/create",
+        data={"csrf_token": bob_csrf, "name": "bobweb", "port": "8105", "mode": "static"},
+        follow_redirects=True,
+    )
+    assert r_bob_site.status_code == 200
+    assert "Assigned Port: <code>8105</code>" in r_bob_site.text
+
+    # Bob cannot edit or delete Alice's site
+    assert (
+        bob_client.post(
+            f"/sites/{docs_site['id']}/config",
+            data={"csrf_token": bob_csrf, "mode": "static", "static_dir": "public"},
+        ).status_code
+        == 403
+    )
+    assert (
+        bob_client.post(
+            f"/sites/{docs_site['id']}/delete",
+            data={"csrf_token": bob_csrf},
+        ).status_code
+        == 403
+    )
+
+    # Bad CSRF on /sites/{id}/delete -> 403
+    assert (
+        alice_client.post(
+            f"/sites/{docs_site['id']}/delete",
+            data={"csrf_token": "tampered"},
+        ).status_code
+        == 403
+    )
+
+    # Alice deletes her 'docs' site -> port 8107 freed and removed from Caddyfile
+    r_del = alice_client.post(
+        f"/sites/{docs_site['id']}/delete",
+        data={"csrf_token": docs_csrf},
+        follow_redirects=True,
+    )
+    assert r_del.status_code == 200
+    assert "Removed site" in r_del.text
+    assert app.state.db.get_site_by_id(docs_site["id"]) is None
+    assert 8107 in app.state.db.available_ports()
+    assert ":8107 {" not in settings.caddy_file.read_text(encoding="utf-8")
+
+    # Bearer API v1: ports, create, config with port, delete
+    alice_headers = {"Authorization": f"Bearer {alice['api_token']}"}
+    bob_headers = {"Authorization": f"Bearer {bob['api_token']}"}
+
+    ports_res = alice_client.get("/api/v1/ports", headers=alice_headers)
+    assert ports_res.status_code == 200
+    ports_json = ports_res.json()
+    assert 8107 in ports_json["available_ports"]
+    assert 8100 not in ports_json["available_ports"]
+    assert 8105 not in ports_json["available_ports"]
+    assert "bob" not in ports_res.text and "bobweb" not in ports_res.text
+
+    # API create conflict on Bob's port 8105 -> 400
+    api_clash = alice_client.post(
+        "/api/v1/sites",
+        headers=alice_headers,
+        json={"name": "apiapp", "port": 8105, "mode": "static"},
+    )
+    assert api_clash.status_code == 400
+
+    # API create on 8104 -> 201
+    api_create = alice_client.post(
+        "/api/v1/sites",
+        headers=alice_headers,
+        json={"name": "apiapp", "port": 8104, "mode": "app", "start_command": "node index.js"},
+    )
+    assert api_create.status_code == 201
+    assert api_create.json()["port"] == 8104
+    assert api_create.json()["mode"] == "app"
+
+    # API patch port 8104 -> 8108
+    api_patch = alice_client.patch(
+        "/api/v1/sites/apiapp/config",
+        headers=alice_headers,
+        json={"port": 8108},
+    )
+    assert api_patch.status_code == 200
+    assert api_patch.json()["port"] == 8108
+    assert 8104 in app.state.db.available_ports()
+
+    # Bob cannot delete Alice's site via API (404)
+    assert alice_client.delete("/api/v1/sites/apiapp", headers=bob_headers).status_code == 404
+
+    # Alice deletes via API (200) -> port 8108 freed
+    api_del = alice_client.delete("/api/v1/sites/apiapp", headers=alice_headers)
+    assert api_del.status_code == 200
+    assert api_del.json()["deleted"] is True
+    assert api_del.json()["port"] == 8108
+    assert 8108 in app.state.db.available_ports()
