@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import pytest
+from cryptography.hazmat.primitives import serialization
 
 from harborbox.db import Database
 from harborbox.security import (
     ValidationError,
     generate_api_token,
+    generate_ssh_keypair,
     hash_linux_password,
     hash_panel_password,
     validate_env_key,
@@ -104,3 +106,36 @@ def test_db_users_sites_and_port_allocation(settings):
     # Duplicate site name for same user should fail
     with pytest.raises(ValidationError):
         db.create_site(user_id=u1["id"], name="blog")
+
+
+def test_ssh_keypair_generation():
+    ed = generate_ssh_keypair("ed25519", comment="alice@harborbox")
+    assert ed["key_type"] == "ed25519"
+    assert ed["public_key"].startswith("ssh-ed25519 ")
+    assert ed["public_key"].endswith(" alice@harborbox")
+    assert "BEGIN OPENSSH PRIVATE KEY" in ed["private_key"]
+    assert ed["fingerprint"].startswith("SHA256:")
+    assert validate_ssh_public_key(ed["public_key"]) == ed["public_key"]
+
+    loaded_ed = serialization.load_ssh_private_key(ed["private_key"].encode("utf-8"), password=None)
+    assert loaded_ed.public_key().public_bytes(
+        serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH
+    ).decode("utf-8") == ed["public_key"].rsplit(" ", 1)[0]
+
+    rsa_kp = generate_ssh_keypair("rsa", comment="deploy", passphrase="KeyPassword!99")
+    assert rsa_kp["key_type"] == "rsa"
+    assert rsa_kp["public_key"].startswith("ssh-rsa ")
+    assert rsa_kp["fingerprint"].startswith("SHA256:")
+    assert validate_ssh_public_key(rsa_kp["public_key"]) == rsa_kp["public_key"]
+
+    with pytest.raises((TypeError, ValueError)):
+        serialization.load_ssh_private_key(rsa_kp["private_key"].encode("utf-8"), password=None)
+    loaded_rsa = serialization.load_ssh_private_key(
+        rsa_kp["private_key"].encode("utf-8"), password=b"KeyPassword!99"
+    )
+    assert loaded_rsa.key_size == 4096
+
+    with pytest.raises(ValidationError):
+        generate_ssh_keypair("dsa")
+    with pytest.raises(ValidationError):
+        generate_ssh_keypair("ed25519", passphrase="bad\x00pass")

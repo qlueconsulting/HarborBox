@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hmac
 import hashlib
 from pathlib import Path, PurePosixPath
@@ -11,6 +12,8 @@ import subprocess
 from typing import TYPE_CHECKING
 
 import bcrypt
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ed25519, rsa
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 
 if TYPE_CHECKING:
@@ -216,6 +219,62 @@ def validate_start_command(command: str, mode: str) -> str:
 
 def generate_api_token() -> str:
     return f"hb_{secrets.token_urlsafe(32)}"
+
+
+def generate_ssh_keypair(
+    key_type: str = "ed25519",
+    comment: str = "",
+    passphrase: str = "",
+) -> dict[str, str]:
+    """Generate an OpenSSH keypair in memory without persisting the private key."""
+    clean_type = (key_type or "ed25519").strip().lower()
+    if clean_type not in {"ed25519", "rsa"}:
+        raise ValidationError("Unsupported key type. Choose 'ed25519' or 'rsa'.")
+
+    if "\x00" in passphrase:
+        raise ValidationError("Passphrase cannot contain NUL characters.")
+    if len(passphrase) > 256:
+        raise ValidationError("Passphrase cannot exceed 256 characters.")
+
+    raw_comment = comment or ""
+    if "\x00" in raw_comment or "\n" in raw_comment or "\r" in raw_comment:
+        raise ValidationError("Key comment cannot contain control characters.")
+    clean_comment = re.sub(r"\s+", "-", raw_comment.strip())[:128]
+
+    encryption: serialization.KeySerializationEncryption
+    if passphrase:
+        encryption = serialization.BestAvailableEncryption(passphrase.encode("utf-8"))
+    else:
+        encryption = serialization.NoEncryption()
+
+    if clean_type == "ed25519":
+        priv_obj = ed25519.Ed25519PrivateKey.generate()
+    else:
+        priv_obj = rsa.generate_private_key(public_exponent=65537, key_size=4096)
+
+    private_key = priv_obj.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.OpenSSH,
+        encryption_algorithm=encryption,
+    ).decode("utf-8")
+
+    public_base = priv_obj.public_key().public_bytes(
+        encoding=serialization.Encoding.OpenSSH,
+        format=serialization.PublicFormat.OpenSSH,
+    ).decode("utf-8")
+    public_key = f"{public_base} {clean_comment}" if clean_comment else public_base
+    public_key = validate_ssh_public_key(public_key)
+
+    blob_b64 = public_key.split(None, 2)[1]
+    digest = hashlib.sha256(base64.b64decode(blob_b64)).digest()
+    fingerprint = "SHA256:" + base64.b64encode(digest).decode("ascii").rstrip("=")
+
+    return {
+        "key_type": clean_type,
+        "public_key": public_key,
+        "private_key": private_key,
+        "fingerprint": fingerprint,
+    }
 
 
 class SessionManager:

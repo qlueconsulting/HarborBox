@@ -1,34 +1,127 @@
 {% extends "base.html" %}
 {% block title %}Users — HarborBox Admin{% endblock %}
 {% block content %}
-<div class="card">
-  <h2>Create User</h2>
-  <p class="muted">Creates a Web UI account and a matching Linux SSH/SFTP user (<code>/home/&lt;username&gt;</code>).</p>
-  <form method="post" action="/admin/users/create">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <div class="grid-2">
-      <div class="form-row">
-        <label for="username">Username (lowercase, 2–31 chars)</label>
-        <input id="username" name="username" type="text" placeholder="alice" required>
+{% if generated_key %}
+<div class="card" style="border-color: var(--accent);">
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.75rem;margin-bottom:0.75rem;">
+    <h2 style="margin:0;">Generated SSH Keypair (Shown Once)</h2>
+    <span class="badge badge-role">{{ generated_key.key_type|upper }}</span>
+  </div>
+  <div class="flash flash-ok">
+    <strong>Save or download the private key now.</strong>
+    HarborBox does not store the private key on the server.
+    {% if generated_key.assigned %}
+      The public key has been added to <code>{{ generated_key.username }}</code>'s <code>authorized_keys</code>.
+    {% else %}
+      This keypair was not assigned to a user yet — paste the public key below into <em>Create User</em> or a user's SSH keys.
+    {% endif %}
+  </div>
+  <p class="muted" style="margin-bottom:0.85rem;">
+    Label: <code>{{ generated_key.label }}</code> &middot;
+    Fingerprint: <code>{{ generated_key.fingerprint }}</code> &middot;
+    Passphrase: <code>{{ "protected" if generated_key.has_passphrase else "none" }}</code>
+  </p>
+
+  <div class="form-row">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.35rem;flex-wrap:wrap;">
+      <label for="generated-private-key" style="margin:0;">Private Key (keep secret)</label>
+      <div style="display:flex;gap:0.45rem;">
+        <button type="button" class="btn btn-sm" data-filename="{{ generated_key.filename }}" onclick="downloadPrivateKey(this)">Download Private Key</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="copyTextarea('generated-private-key', this)">Copy Private Key</button>
+      </div>
+    </div>
+    <textarea id="generated-private-key" readonly rows="8">{{ generated_key.private_key }}</textarea>
+  </div>
+
+  <div class="form-row">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;margin-bottom:0.35rem;flex-wrap:wrap;">
+      <label for="generated-public-key" style="margin:0;">Public Key</label>
+      <div style="display:flex;gap:0.45rem;">
+        <button type="button" class="btn btn-secondary btn-sm" onclick="copyTextarea('generated-public-key', this)">Copy Public Key</button>
+        {% if not generated_key.assigned %}
+        <button type="button" class="btn btn-secondary btn-sm" onclick="fillCreateUserKey()">Use in Create User Form</button>
+        {% endif %}
+      </div>
+    </div>
+    <textarea id="generated-public-key" readonly rows="2">{{ generated_key.public_key }}</textarea>
+  </div>
+
+  {% if generated_key.assigned %}
+  <div>
+    <label>Quick Connect Commands</label>
+    <pre>chmod 600 {{ generated_key.filename }}
+ssh -i {{ generated_key.filename }} -p {{ settings.ssh_port }} {{ generated_key.username }}@{{ host_display }}
+sftp -i {{ generated_key.filename }} -P {{ settings.ssh_port }} {{ generated_key.username }}@{{ host_display }}</pre>
+  </div>
+  {% endif %}
+</div>
+{% endif %}
+
+<div class="grid-2">
+  <div class="card">
+    <h2>Create User</h2>
+    <p class="muted">Creates a Web UI account and a matching Linux SSH/SFTP user (<code>/home/&lt;username&gt;</code>).</p>
+    <form method="post" action="/admin/users/create">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="grid-2">
+        <div class="form-row">
+          <label for="username">Username (lowercase, 2–31 chars)</label>
+          <input id="username" name="username" type="text" placeholder="alice" required>
+        </div>
+        <div class="form-row">
+          <label for="role">Role</label>
+          <select id="role" name="role">
+            <option value="user" selected>User (SSH + own sites)</option>
+            <option value="admin">Admin (full control)</option>
+          </select>
+        </div>
       </div>
       <div class="form-row">
-        <label for="role">Role</label>
-        <select id="role" name="role">
-          <option value="user" selected>User (SSH + own sites)</option>
-          <option value="admin">Admin (full control)</option>
+        <label for="password">Initial Password (min 8 chars; used for Web UI &amp; SSH/SFTP)</label>
+        <input id="password" name="password" type="password" minlength="8" required>
+      </div>
+      <div class="form-row">
+        <label for="ssh_public_key">Optional Initial SSH Public Key</label>
+        <textarea id="ssh_public_key" name="ssh_public_key" rows="2" placeholder="ssh-ed25519 AAAA..."></textarea>
+      </div>
+      <button type="submit" class="btn">Create User</button>
+    </form>
+  </div>
+
+  <div class="card">
+    <h2>SSH Key Generator</h2>
+    <p class="muted">Generate a fresh OpenSSH keypair in memory. Assign the public key directly to an existing user or generate one for a new user.</p>
+    <form method="post" action="/admin/ssh-keys/generate">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <div class="form-row">
+        <label for="gen_user_id">Assign to User</label>
+        <select id="gen_user_id" name="user_id">
+          <option value="">Don't assign yet (generate only)</option>
+          {% for u in users %}
+            <option value="{{ u.id }}">{{ u.username }} ({{ u.role }})</option>
+          {% endfor %}
         </select>
       </div>
-    </div>
-    <div class="form-row">
-      <label for="password">Initial Password (min 8 chars; used for Web UI &amp; SSH/SFTP)</label>
-      <input id="password" name="password" type="password" minlength="8" required>
-    </div>
-    <div class="form-row">
-      <label for="ssh_public_key">Optional Initial SSH Public Key</label>
-      <textarea id="ssh_public_key" name="ssh_public_key" rows="2" placeholder="ssh-ed25519 AAAA..."></textarea>
-    </div>
-    <button type="submit" class="btn">Create User</button>
-  </form>
+      <div class="grid-2">
+        <div class="form-row">
+          <label for="gen_label">Key Label</label>
+          <input id="gen_label" name="label" type="text" value="admin-generated" maxlength="64" required>
+        </div>
+        <div class="form-row">
+          <label for="gen_key_type">Key Type</label>
+          <select id="gen_key_type" name="key_type">
+            <option value="ed25519" selected>Ed25519 (recommended)</option>
+            <option value="rsa">RSA 4096-bit</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-row">
+        <label for="gen_passphrase">Optional Passphrase</label>
+        <input id="gen_passphrase" name="passphrase" type="password" autocomplete="new-password" placeholder="Leave blank for no passphrase">
+      </div>
+      <button type="submit" class="btn">Generate SSH Keypair</button>
+    </form>
+  </div>
 </div>
 
 <div class="card">
@@ -70,8 +163,12 @@
             <summary class="muted" style="cursor:pointer;">Manage SSH keys ({{ u.ssh_keys|length }})</summary>
             <div style="margin-top:0.5rem;">
               {% for k in u.ssh_keys %}
-                <div class="muted" style="margin-bottom:0.25rem;">
-                  <strong>{{ k.label }}</strong>: <code>{{ k.public_key[:44] }}...</code>
+                <div class="muted" style="margin-bottom:0.3rem;display:flex;align-items:center;justify-content:space-between;gap:0.5rem;">
+                  <span><strong>{{ k.label }}</strong>: <code>{{ k.public_key[:44] }}...</code></span>
+                  <form method="post" action="/admin/users/{{ u.id }}/ssh-keys/{{ k.id }}/delete" class="inline-form">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <button type="submit" class="btn btn-danger btn-sm">Remove</button>
+                  </form>
                 </div>
               {% endfor %}
               <form method="post" action="/admin/users/{{ u.id }}/ssh-keys/add" style="margin-top:0.4rem;">
@@ -90,4 +187,52 @@
     </tbody>
   </table>
 </div>
+
+<script>
+function copyTextarea(elementId, btn) {
+  const el = document.getElementById(elementId);
+  if (!el) return;
+  const text = el.value;
+  const markCopied = () => {
+    const prev = btn.textContent;
+    btn.textContent = 'Copied!';
+    setTimeout(() => { btn.textContent = prev; }, 1500);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(markCopied).catch(() => {
+      el.select();
+      document.execCommand('copy');
+      markCopied();
+    });
+  } else {
+    el.select();
+    document.execCommand('copy');
+    markCopied();
+  }
+}
+
+function downloadPrivateKey(btn) {
+  const el = document.getElementById('generated-private-key');
+  if (!el) return;
+  const filename = btn.dataset.filename || 'id_harborbox';
+  const blob = new Blob([el.value], { type: 'application/x-pem-file' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function fillCreateUserKey() {
+  const src = document.getElementById('generated-public-key');
+  const dst = document.getElementById('ssh_public_key');
+  if (!src || !dst) return;
+  dst.value = src.value.trim();
+  dst.focus();
+  dst.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+</script>
 {% endblock %}

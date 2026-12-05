@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 from typing import Any
 from urllib.parse import quote
 
@@ -20,6 +21,7 @@ from .security import (
     SessionManager,
     ValidationError,
     generate_api_token,
+    generate_ssh_keypair,
     hash_linux_password,
     hash_panel_password,
     validate_env_key,
@@ -461,16 +463,79 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
 
     # ---- Admin: Users ----
 
-    @app.get("/admin/users", response_class=HTMLResponse)
-    def admin_users_page(request: Request):
-        _require_admin_user(request)
+    def _load_admin_users_with_keys() -> list[dict]:
         users = db.list_users()
         users_with_keys = []
         for u in users:
             entry = dict(u)
             entry["ssh_keys"] = db.list_ssh_keys_for_user(int(u["id"]))
             users_with_keys.append(entry)
-        return _render(request, "admin_users.html", {"users": users_with_keys})
+        return users_with_keys
+
+    @app.get("/admin/users", response_class=HTMLResponse)
+    def admin_users_page(request: Request):
+        _require_admin_user(request)
+        return _render(request, "admin_users.html", {"users": _load_admin_users_with_keys(), "generated_key": None})
+
+    @app.post("/admin/ssh-keys/generate", response_class=HTMLResponse)
+    def admin_generate_ssh_key(
+        request: Request,
+        csrf_token: str = Form(""),
+        user_id: str = Form(""),
+        label: str = Form("admin-generated"),
+        key_type: str = Form("ed25519"),
+        passphrase: str = Form(""),
+    ):
+        _, nonce = _require_admin_user(request)
+        _verify_csrf(nonce, csrf_token)
+
+        target: dict | None = None
+        if user_id.strip():
+            try:
+                target_id = int(user_id.strip())
+            except ValueError:
+                return _redirect("/admin/users", "Invalid user selection.", flash_kind="err")
+            target = db.get_user_by_id(target_id)
+            if not target:
+                return _redirect("/admin/users", "Selected user not found.", flash_kind="err")
+
+        clean_label = (label or "admin-generated").strip()[:64] or "admin-generated"
+        comment = f"{target['username']}@harborbox" if target else "harborbox"
+        try:
+            keypair = generate_ssh_keypair(key_type=key_type, comment=comment, passphrase=passphrase)
+        except ValidationError as exc:
+            return _redirect("/admin/users", str(exc), flash_kind="err")
+
+        if target is not None:
+            db.add_ssh_key(int(target["id"]), clean_label, keypair["public_key"])
+            sys_mgr.sync_ssh_keys(target, db.list_ssh_keys_for_user(int(target["id"])))
+
+        safe_label = re.sub(r"[^a-z0-9_-]+", "-", clean_label.lower()).strip("-") or "key"
+        filename = (
+            f"id_{keypair['key_type']}_{target['username']}_{safe_label}"
+            if target is not None
+            else f"id_{keypair['key_type']}_{safe_label}"
+        )
+
+        generated_key = {
+            "username": target["username"] if target is not None else "",
+            "label": clean_label,
+            "key_type": keypair["key_type"],
+            "fingerprint": keypair["fingerprint"],
+            "public_key": keypair["public_key"],
+            "private_key": keypair["private_key"],
+            "filename": filename,
+            "assigned": target is not None,
+            "has_passphrase": bool(passphrase),
+        }
+        resp = _render(
+            request,
+            "admin_users.html",
+            {"users": _load_admin_users_with_keys(), "generated_key": generated_key},
+        )
+        resp.headers["Cache-Control"] = "no-store"
+        resp.headers["Pragma"] = "no-cache"
+        return resp
 
     @app.post("/admin/users/create")
     def admin_create_user(
@@ -547,6 +612,23 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
         db.add_ssh_key(user_id, label, clean_key)
         sys_mgr.sync_ssh_keys(target, db.list_ssh_keys_for_user(user_id))
         return _redirect("/admin/users", f"Added SSH key for '{target['username']}'.")
+
+    @app.post("/admin/users/{user_id}/ssh-keys/{key_id}/delete")
+    def admin_delete_user_ssh_key(
+        request: Request,
+        user_id: int,
+        key_id: int,
+        csrf_token: str = Form(""),
+    ):
+        _, nonce = _require_admin_user(request)
+        _verify_csrf(nonce, csrf_token)
+        target = db.get_user_by_id(user_id)
+        if not target:
+            return _redirect("/admin/users", "User not found.", flash_kind="err")
+        if db.delete_ssh_key(key_id, user_id=user_id):
+            sys_mgr.sync_ssh_keys(target, db.list_ssh_keys_for_user(user_id))
+            return _redirect("/admin/users", f"Removed SSH key for '{target['username']}'.")
+        return _redirect("/admin/users", "SSH key not found.", flash_kind="err")
 
     @app.post("/admin/users/{user_id}/delete")
     def admin_delete_user(

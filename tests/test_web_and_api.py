@@ -167,3 +167,124 @@ def test_admin_workflow_rbac_and_user_self_service(app, settings):
         "/api/v1/sites/api/env/PORT", headers=headers, json={"value": "9000"}
     )
     assert bad_env.status_code == 400
+
+
+def test_admin_ssh_key_generator_and_delete(app, settings):
+    admin_client = TestClient(app)
+    res = admin_client.post(
+        "/login",
+        data={"username": "admin", "password": "AdminPassword123!"},
+        follow_redirects=True,
+    )
+    assert res.status_code == 200
+
+    users_page = admin_client.get("/admin/users")
+    assert users_page.status_code == 200
+    assert "SSH Key Generator" in users_page.text
+    csrf = _extract_csrf(users_page.text)
+
+    # Create a target user
+    create_res = admin_client.post(
+        "/admin/users/create",
+        data={
+            "csrf_token": csrf,
+            "username": "bob",
+            "role": "user",
+            "password": "BobPassword1!",
+            "ssh_public_key": "",
+        },
+        follow_redirects=True,
+    )
+    assert create_res.status_code == 200
+    bob = app.state.db.get_user_by_username("bob")
+    assert bob is not None
+
+    # Invalid/missing CSRF must fail with 403
+    bad_csrf = admin_client.post(
+        "/admin/ssh-keys/generate",
+        data={"csrf_token": "invalid", "user_id": str(bob["id"]), "label": "laptop", "key_type": "ed25519"},
+    )
+    assert bad_csrf.status_code == 403
+
+    # Generate keypair assigned to bob
+    gen_res = admin_client.post(
+        "/admin/ssh-keys/generate",
+        data={
+            "csrf_token": csrf,
+            "user_id": str(bob["id"]),
+            "label": "laptop",
+            "key_type": "ed25519",
+            "passphrase": "",
+        },
+    )
+    assert gen_res.status_code == 200
+    assert gen_res.headers.get("cache-control") == "no-store"
+    assert "Generated SSH Keypair (Shown Once)" in gen_res.text
+    assert "BEGIN OPENSSH PRIVATE KEY" in gen_res.text
+    assert "ssh-ed25519 " in gen_res.text
+    assert "SHA256:" in gen_res.text
+
+    bob_keys = app.state.db.list_ssh_keys_for_user(bob["id"])
+    assert len(bob_keys) == 1
+    assert bob_keys[0]["label"] == "laptop"
+    assert bob_keys[0]["public_key"].startswith("ssh-ed25519 ")
+    assert "PRIVATE KEY" not in bob_keys[0]["public_key"]
+
+    auth_keys_path = settings.home_dir / "bob" / ".ssh" / "authorized_keys"
+    assert auth_keys_path.is_file()
+    auth_text = auth_keys_path.read_text(encoding="utf-8")
+    assert bob_keys[0]["public_key"] in auth_text
+    assert "PRIVATE KEY" not in auth_text
+
+    # Generate an unassigned keypair (should not write to DB)
+    unassigned_res = admin_client.post(
+        "/admin/ssh-keys/generate",
+        data={
+            "csrf_token": csrf,
+            "user_id": "",
+            "label": "staging",
+            "key_type": "ed25519",
+            "passphrase": "SecretPassphrase1!",
+        },
+    )
+    assert unassigned_res.status_code == 200
+    assert "BEGIN OPENSSH PRIVATE KEY" in unassigned_res.text
+    assert "Use in Create User Form" in unassigned_res.text
+    assert len(app.state.db.list_ssh_keys_for_user(bob["id"])) == 1
+
+    # Non-admin user must receive 403 on generator & delete routes
+    bob_client = TestClient(app)
+    bob_login = bob_client.post(
+        "/login",
+        data={"username": "bob", "password": "BobPassword1!"},
+        follow_redirects=True,
+    )
+    assert bob_login.status_code == 200
+    bob_account = bob_client.get("/account")
+    bob_csrf = _extract_csrf(bob_account.text)
+
+    assert (
+        bob_client.post(
+            "/admin/ssh-keys/generate",
+            data={"csrf_token": bob_csrf, "user_id": str(bob["id"]), "label": "hack", "key_type": "ed25519"},
+        ).status_code
+        == 403
+    )
+    assert (
+        bob_client.post(
+            f"/admin/users/{bob['id']}/ssh-keys/{bob_keys[0]['id']}/delete",
+            data={"csrf_token": bob_csrf},
+        ).status_code
+        == 403
+    )
+
+    # Admin can remove bob's SSH key and sync authorized_keys
+    del_res = admin_client.post(
+        f"/admin/users/{bob['id']}/ssh-keys/{bob_keys[0]['id']}/delete",
+        data={"csrf_token": csrf},
+        follow_redirects=True,
+    )
+    assert del_res.status_code == 200
+    assert "Removed SSH key" in del_res.text
+    assert app.state.db.list_ssh_keys_for_user(bob["id"]) == []
+    assert auth_keys_path.read_text(encoding="utf-8").strip() == ""
