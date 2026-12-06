@@ -542,3 +542,66 @@ def test_user_self_service_sites_and_ports(app, settings):
     assert api_del.json()["deleted"] is True
     assert api_del.json()["port"] == 8108
     assert 8108 in app.state.db.available_ports()
+
+
+def test_port_change_preserves_uploaded_files_and_surfaces_reload_errors(app, settings):
+    from unittest.mock import patch
+
+    admin_client = TestClient(app)
+    admin_client.post(
+        "/login",
+        data={"username": "admin", "password": "AdminPassword123!"},
+        follow_redirects=True,
+    )
+    users_page = admin_client.get("/admin/users")
+    admin_csrf = _extract_csrf(users_page.text)
+    admin_client.post(
+        "/admin/users/create",
+        data={"csrf_token": admin_csrf, "username": "carol", "role": "user", "password": "CarolPass123!"},
+        follow_redirects=True,
+    )
+
+    carol_client = TestClient(app)
+    dash = carol_client.post(
+        "/login",
+        data={"username": "carol", "password": "CarolPass123!"},
+        follow_redirects=True,
+    )
+    csrf = _extract_csrf(dash.text)
+
+    # Create static site on 8100 and write custom uploaded HTML
+    carol_client.post(
+        "/sites/create",
+        data={"csrf_token": csrf, "name": "landing", "port": "8100", "mode": "static", "static_dir": "public"},
+        follow_redirects=True,
+    )
+    site = app.state.db.get_site_by_user_and_name(app.state.db.get_user_by_username("carol")["id"], "landing")
+    assert site is not None
+    uploaded_index = settings.home_dir / "carol" / "sites" / "landing" / "public" / "index.html"
+    uploaded_index.write_text("<h1>My Uploaded Site</h1>", encoding="utf-8")
+
+    # Change port 8100 -> 8106
+    detail = carol_client.get(f"/sites/{site['id']}")
+    site_csrf = _extract_csrf(detail.text)
+    move_res = carol_client.post(
+        f"/sites/{site['id']}/config",
+        data={"csrf_token": site_csrf, "port": "8106", "mode": "static", "static_dir": "public"},
+        follow_redirects=True,
+    )
+    assert move_res.status_code == 200
+    assert "now serving on port 8106" in move_res.text
+    assert uploaded_index.read_text(encoding="utf-8") == "<h1>My Uploaded Site</h1>"
+    caddy_text = settings.caddy_file.read_text(encoding="utf-8")
+    assert ":8106 {" in caddy_text
+    assert ":8100 {" not in caddy_text
+
+    # Reload failure surfaces as flash-err instead of silent success or 500
+    with patch.object(app.state.sys, "reload_caddy", side_effect=RuntimeError("caddy reload failed")):
+        err_res = carol_client.post(
+            f"/sites/{site['id']}/config",
+            data={"csrf_token": site_csrf, "port": "8109", "mode": "static", "static_dir": "public"},
+            follow_redirects=True,
+        )
+    assert err_res.status_code == 200
+    assert "flash-err" in err_res.text
+    assert "caddy reload failed" in err_res.text

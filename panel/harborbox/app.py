@@ -334,7 +334,7 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
                 spa_fallback=spa_fallback is not None,
                 auto_start=auto_start_val,
             )
-        except ValidationError as exc:
+        except (ValidationError, ValueError, RuntimeError) as exc:
             return _redirect("/", str(exc), flash_kind="err")
         return _redirect(f"/sites/{site['id']}", f"Created site '{site['name']}' on port {site['port']}.")
 
@@ -394,6 +394,7 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
             clean_static = validate_rel_subpath(static_dir, "static_dir", default="public")
             clean_work = validate_rel_subpath(work_dir, "work_dir", default=".")
             prev_mode = site["mode"]
+            prev_port = int(site["port"])
             updated = db.update_site_config(
                 site_id=site_id,
                 mode=clean_mode,
@@ -405,8 +406,13 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
                 port=new_port,
             )
             sys_mgr.apply_site_change(db, updated, prev_mode=prev_mode, restart_if_running=True)
-        except ValidationError as exc:
+        except (ValidationError, ValueError, RuntimeError) as exc:
             return _redirect(f"/sites/{site_id}", str(exc), flash_kind="err")
+        if int(updated["port"]) != prev_port:
+            return _redirect(
+                f"/sites/{site_id}",
+                f"Updated configuration for '{site['name']}' (now serving on port {updated['port']}).",
+            )
         return _redirect(f"/sites/{site_id}", f"Updated configuration for '{site['name']}'.")
 
     @app.post("/sites/{site_id}/delete")
@@ -820,7 +826,7 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
                 spa_fallback=spa_fallback is not None,
                 auto_start=True,
             )
-        except (ValidationError, ValueError) as exc:
+        except (ValidationError, ValueError, RuntimeError) as exc:
             return _redirect("/admin/sites", str(exc), flash_kind="err")
         return _redirect("/admin/sites", f"Created site '{site['name']}' for '{owner['username']}' on port {site['port']}.")
 
@@ -840,7 +846,7 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
             new_port = validate_port(port, cfg)
             updated = db.update_site_port(site_id, new_port)
             sys_mgr.apply_site_change(db, updated, prev_mode=updated["mode"], restart_if_running=True)
-        except ValidationError as exc:
+        except (ValidationError, ValueError, RuntimeError) as exc:
             return _redirect("/admin/sites", str(exc), flash_kind="err")
         return _redirect("/admin/sites", f"Reassigned '{site['name']}' to port {new_port}.")
 
@@ -897,6 +903,8 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
             )
         except ValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
         site["status"] = sys_mgr.site_status(site)
         return site
 
@@ -970,6 +978,8 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
             sys_mgr.apply_site_change(db, updated, prev_mode=prev_mode, restart_if_running=True)
         except ValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
         updated["status"] = sys_mgr.site_status(updated)
         return updated

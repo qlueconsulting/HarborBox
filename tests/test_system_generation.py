@@ -38,7 +38,7 @@ def test_bootstrap_idempotency_and_configs(settings):
     # Empty Caddyfile still has global auto_https off & admin block
     caddy_text = settings.caddy_file.read_text(encoding="utf-8")
     assert "auto_https off" in caddy_text
-    assert "admin localhost:2019" in caddy_text
+    assert "admin 127.0.0.1:2019" in caddy_text
 
     # Add user + 2 sites (1 static SPA, 1 app)
     sys_mgr = SystemManager(settings)
@@ -104,3 +104,66 @@ def test_bootstrap_idempotency_and_configs(settings):
     sys_mgr.apply_site_change(db, updated_app, prev_mode="app")
     assert not (settings.supervisor_dir / f"site_{s_app['id']}.conf").exists()
     assert ":8101 {" in settings.caddy_file.read_text(encoding="utf-8")
+
+
+def test_reload_caddy_args_fallback_and_status(settings):
+    import dataclasses
+    import subprocess
+    from unittest.mock import patch
+    import pytest
+
+    live_settings = dataclasses.replace(settings, dry_run=False)
+    sys_mgr = SystemManager(live_settings)
+    sys_mgr.ensure_directories()
+    live_settings.caddy_file.write_text("{\n    auto_https off\n    admin 127.0.0.1:2019\n}\n", encoding="utf-8")
+
+    # 1. Normal reload passes --address, --config, --adapter caddyfile, --force and does not invoke supervisorctl
+    calls = []
+
+    def fake_run_ok(cmd, check=True):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with patch.object(sys_mgr, "_run", side_effect=fake_run_ok):
+        sys_mgr.reload_caddy()
+
+    assert len(calls) == 1
+    assert "reload" in calls[0]
+    assert "--address" in calls[0]
+    assert "127.0.0.1:2019" in calls[0]
+    assert "--force" in calls[0]
+    assert "--adapter" in calls[0]
+    assert "caddyfile" in calls[0]
+
+    # 2. If caddy reload fails, falls back to supervisorctl restart caddy
+    fallback_calls = []
+
+    def fake_run_fallback(cmd, check=True):
+        fallback_calls.append(cmd)
+        if "reload" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", "connection refused")
+        return subprocess.CompletedProcess(cmd, 0, "caddy: started\n", "")
+
+    with patch.object(sys_mgr, "_run", side_effect=fake_run_fallback):
+        sys_mgr.reload_caddy()
+
+    assert len(fallback_calls) == 2
+    assert fallback_calls[1][-2:] == ["restart", "caddy"]
+
+    # 3. If both caddy reload and supervisorctl restart caddy fail, raises RuntimeError
+    def fake_run_fail(cmd, check=True):
+        return subprocess.CompletedProcess(cmd, 1, "", "boom")
+
+    with patch.object(sys_mgr, "_run", side_effect=fake_run_fail):
+        with pytest.raises(RuntimeError, match="Failed to reload Caddy"):
+            sys_mgr.reload_caddy()
+
+    # 4. site_status reflects Caddy supervisor state for static sites
+    static_site = {"id": 1, "username": "alice", "name": "web", "port": 8100, "mode": "static"}
+    assert sys_mgr.site_status(static_site, supervisor_statuses={"caddy": {"state": "RUNNING", "detail": "pid 42"}}) == {
+        "state": "STATIC",
+        "detail": "Served by Caddy on :8100",
+    }
+    bad_status = sys_mgr.site_status(static_site, supervisor_statuses={"caddy": {"state": "FATAL", "detail": "Exited too quickly"}})
+    assert bad_status["state"] == "FATAL"
+    assert "Caddy is FATAL" in bad_status["detail"]

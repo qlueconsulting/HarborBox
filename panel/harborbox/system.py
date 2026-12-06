@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -15,6 +16,8 @@ from .security import ValidationError, safe_resolve_under
 
 if TYPE_CHECKING:
     from .db import Database
+
+log = logging.getLogger("harborbox.system")
 
 
 STARTER_HTML_TEMPLATE = """<!doctype html>
@@ -265,9 +268,19 @@ class SystemManager:
 
     # ---- Config Generation ----
 
+    def _caddy_admin_address(self) -> str:
+        raw = (self.settings.caddy_admin_url or "").strip()
+        for prefix in ("http://", "https://"):
+            if raw.startswith(prefix):
+                raw = raw[len(prefix) :]
+                break
+        raw = raw.split("/", 1)[0].strip()
+        return raw or "127.0.0.1:2019"
+
     def render_caddyfile(self, static_sites: list[dict]) -> str:
+        admin_addr = self._caddy_admin_address()
         blocks = [
-            "{\n    auto_https off\n    admin localhost:2019\n}\n"
+            f"{{\n    auto_https off\n    admin {admin_addr}\n}}\n"
         ]
         for site in sorted(static_sites, key=lambda s: int(s["port"])):
             base = self.site_root(site["username"], site["name"])
@@ -305,17 +318,36 @@ class SystemManager:
     def reload_caddy(self) -> None:
         if self.dry_run:
             return
-        self._run(
+        caddy_bin = shutil.which("caddy") or "/usr/bin/caddy"
+        proc = self._run(
             [
-                "caddy",
+                caddy_bin,
                 "reload",
+                "--address",
+                self._caddy_admin_address(),
                 "--config",
                 self.settings.caddy_file.as_posix(),
                 "--adapter",
                 "caddyfile",
+                "--force",
             ],
             check=False,
         )
+        if proc.returncode == 0:
+            return
+
+        reload_detail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+        log.warning("caddy reload failed (%s): %s; restarting caddy via supervisorctl", proc.returncode, reload_detail)
+        restart_proc = self._run(
+            ["supervisorctl", "-c", self.settings.supervisor_conf, "restart", "caddy"],
+            check=False,
+        )
+        if restart_proc.returncode != 0:
+            restart_detail = (restart_proc.stderr or restart_proc.stdout or f"exit code {restart_proc.returncode}").strip()
+            log.error("supervisorctl restart caddy failed (%s): %s", restart_proc.returncode, restart_detail)
+            raise RuntimeError(
+                f"Failed to reload Caddy ({reload_detail}); supervisor restart also failed ({restart_detail})."
+            )
 
     def write_site_env_file(self, user: dict, site: dict) -> Path:
         self.ensure_directories()
@@ -360,6 +392,7 @@ class SystemManager:
             f"command=/usr/local/bin/harborbox-launch {site_id}\n"
             f"directory={work_dir.as_posix()}\n"
             f"user={username}\n"
+            f'environment=HOME="{self.user_home(username).as_posix()}",USER="{username}"\n'
             f"autostart={autostart}\n"
             f"autorestart=true\n"
             f"startsecs=2\n"
@@ -496,6 +529,14 @@ class SystemManager:
 
     def site_status(self, site: dict, supervisor_statuses: dict[str, dict[str, str]] | None = None) -> dict[str, str]:
         if site["mode"] == "static":
+            if not self.dry_run:
+                statuses = supervisor_statuses if supervisor_statuses is not None else self.get_supervisor_statuses()
+                caddy_info = statuses.get("caddy")
+                if caddy_info and caddy_info["state"] != "RUNNING":
+                    detail = f"Caddy is {caddy_info['state']}"
+                    if caddy_info.get("detail"):
+                        detail += f" ({caddy_info['detail']})"
+                    return {"state": caddy_info["state"], "detail": detail}
             return {"state": "STATIC", "detail": f"Served by Caddy on :{site['port']}"}
         statuses = supervisor_statuses if supervisor_statuses is not None else self.get_supervisor_statuses()
         prog = self.program_name(site["username"], site["name"])
