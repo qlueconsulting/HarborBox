@@ -1,11 +1,147 @@
 {% extends "base.html" %}
-{% block title %}OPNsense Reverse Proxy Guide — HarborBox{% endblock %}
+{% block title %}OPNsense Guide &amp; Automation — HarborBox{% endblock %}
 {% block content %}
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.75rem;">
+    <div>
+      <h2 style="margin:0;">OPNsense Automatic Integration (ACME + HAProxy)</h2>
+      <div class="muted" style="margin-top:0.2rem;">
+        Credentials:
+        {% if opnsense_cfg.credentials_configured %}
+          <span class="badge badge-active">ENV CONFIGURED</span>
+          <code>{{ opnsense_cfg.url }}</code>
+        {% else %}
+          <span class="badge badge-pending">NOT CONFIGURED</span>
+          Set <code>OPNSENSE_URL</code>, <code>OPNSENSE_API_KEY</code>, and <code>OPNSENSE_API_SECRET</code> in <code>.env</code>.
+        {% endif %}
+        &middot;
+        Routing:
+        {% if opnsense_cfg.ready_for_routing %}
+          <span class="badge badge-active">READY</span>
+        {% else %}
+          <span class="badge badge-pending">INCOMPLETE</span>
+        {% endif %}
+        &middot;
+        HTTP-01 ACME:
+        {% if opnsense_cfg.ready_for_acme %}
+          <span class="badge badge-active">READY</span>
+        {% else %}
+          <span class="badge badge-pending">WILDCARD ONLY</span>
+        {% endif %}
+      </div>
+    </div>
+    <form method="post" action="/admin/opnsense/test" class="inline-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="btn btn-secondary btn-sm">Test Connection &amp; Load Options</button>
+    </form>
+  </div>
+
+  {% if discovery %}
+    <div class="flash {% if discovery.ok %}flash-ok{% else %}flash-err{% endif %}" style="margin-top:0.85rem;">
+      {% if discovery.ok %}
+        <strong>Connected to OPNsense.</strong>
+        HAProxy API OK ({{ discovery.frontends|length }} frontend(s)) &middot;
+        ACME Client API OK ({{ discovery.acme_accounts|length }} account(s), {{ discovery.acme_validations|length }} validation method(s), {{ discovery.acme_cert_count }} cert(s)).
+      {% else %}
+        <strong>Connection check reported issues:</strong>
+        <ul style="margin:0.35rem 0 0 1.2rem;">
+          {% for err in discovery.errors %}
+            <li>{{ err }}</li>
+          {% endfor %}
+        </ul>
+      {% endif %}
+    </div>
+  {% endif %}
+
+  <form method="post" action="/admin/opnsense/settings" style="margin-top:1rem;">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="grid-2">
+      <div class="form-row">
+        <label for="backend_host">HarborBox Backend Host (LAN IP/hostname OPNsense connects to)</label>
+        <input id="backend_host" name="backend_host" type="text" value="{{ opnsense_cfg.backend_host }}" placeholder="e.g. 192.168.1.50">
+      </div>
+      <div class="form-row">
+        <label for="haproxy_frontend_uuid">HAProxy HTTPS Public Service (Frontend)</label>
+        {% if discovery and discovery.frontends %}
+          <select id="haproxy_frontend_uuid" name="haproxy_frontend_uuid">
+            <option value="">-- Select frontend --</option>
+            {% for f in discovery.frontends %}
+              <option value="{{ f.uuid }}" {% if f.uuid == opnsense_cfg.haproxy_frontend_uuid %}selected{% endif %}>
+                {{ f.name }} ({{ f.bind }}{% if f.ssl_enabled %}, SSL{% endif %})
+              </option>
+            {% endfor %}
+          </select>
+        {% else %}
+          <input id="haproxy_frontend_uuid" name="haproxy_frontend_uuid" type="text" value="{{ opnsense_cfg.haproxy_frontend_uuid }}" placeholder="Click Test Connection &amp; Load Options or paste UUID">
+        {% endif %}
+      </div>
+      <div class="form-row">
+        <label for="acme_account_uuid">ACME Account (for per-domain HTTP-01 certs)</label>
+        {% if discovery and discovery.acme_accounts %}
+          <select id="acme_account_uuid" name="acme_account_uuid">
+            <option value="">-- None (wildcard certs only) --</option>
+            {% for a in discovery.acme_accounts %}
+              <option value="{{ a.uuid }}" {% if a.uuid == opnsense_cfg.acme_account_uuid %}selected{% endif %}>{{ a.name }}</option>
+            {% endfor %}
+          </select>
+        {% else %}
+          <input id="acme_account_uuid" name="acme_account_uuid" type="text" value="{{ opnsense_cfg.acme_account_uuid }}" placeholder="Optional UUID (click Test Connection to load)">
+        {% endif %}
+      </div>
+      <div class="form-row">
+        <label for="acme_validation_uuid">ACME Validation Method (HTTP-01)</label>
+        {% if discovery and discovery.acme_validations %}
+          <select id="acme_validation_uuid" name="acme_validation_uuid">
+            <option value="">-- None (wildcard certs only) --</option>
+            {% for v in discovery.acme_validations %}
+              <option value="{{ v.uuid }}" {% if v.uuid == opnsense_cfg.acme_validation_uuid %}selected{% endif %}>{{ v.name }} ({{ v.method }})</option>
+            {% endfor %}
+          </select>
+        {% else %}
+          <input id="acme_validation_uuid" name="acme_validation_uuid" type="text" value="{{ opnsense_cfg.acme_validation_uuid }}" placeholder="Optional UUID (click Test Connection to load)">
+        {% endif %}
+      </div>
+      <div class="form-row">
+        <label for="acme_automation_uuid">ACME Automation (e.g. Reload HAProxy after renewal)</label>
+        {% if discovery and discovery.acme_automations %}
+          <select id="acme_automation_uuid" name="acme_automation_uuid">
+            <option value="">-- None --</option>
+            {% for a in discovery.acme_automations %}
+              <option value="{{ a.uuid }}" {% if a.uuid == opnsense_cfg.acme_automation_uuid %}selected{% endif %}>{{ a.name }}</option>
+            {% endfor %}
+          </select>
+        {% else %}
+          <input id="acme_automation_uuid" name="acme_automation_uuid" type="text" value="{{ opnsense_cfg.acme_automation_uuid }}" placeholder="Optional UUID (click Test Connection to load)">
+        {% endif %}
+      </div>
+      <div class="form-row">
+        <label for="blocked_domains">Blocked Domains / Suffixes (comma-separated)</label>
+        <input id="blocked_domains" name="blocked_domains" type="text" value="{{ opnsense_cfg.blocked_domains_raw }}" placeholder="router.lan,*.internal.admin">
+      </div>
+    </div>
+    <button type="submit" class="btn">Save OPNsense Settings</button>
+  </form>
+
+  <details style="margin-top:1rem;">
+    <summary class="muted" style="cursor:pointer;"><strong>Least-Privilege OPNsense Setup Guide (harborbox-bot)</strong></summary>
+    <ol style="margin-top:0.65rem;line-height:1.65;">
+      <li>In OPNsense, open <strong>System &rarr; Access &rarr; Groups &rarr; +</strong>, create <code>harborbox-api</code>, and assign <strong>only</strong>: <code>Services: ACME Client</code> and <code>Services: HAProxy</code>.</li>
+      <li>Open <strong>System &rarr; Access &rarr; Users &rarr; +</strong>, create <code>harborbox-bot</code>, set Login Shell to <code>/sbin/nologin</code>, and add it to the <code>harborbox-api</code> group only.</li>
+      <li>Re-open <code>harborbox-bot</code> and under <strong>API keys</strong> click <strong>+</strong> to generate an API key/secret pair (OPNsense API uses the API key/secret, not the user password).</li>
+      <li>Add <code>OPNSENSE_URL</code>, <code>OPNSENSE_API_KEY</code>, and <code>OPNSENSE_API_SECRET</code> to HarborBox's <code>.env</code> file and restart the container.</li>
+      <li>Click <strong>Test Connection &amp; Load Options</strong> above to verify permissions and choose your HAProxy HTTPS frontend and ACME HTTP-01 settings.</li>
+    </ol>
+    <p class="muted">
+      Note: For <strong>HTTP-01</strong> issuance, port <code>80</code> on your router/WAN must reach OPNsense's ACME HTTP-01 listener (or HAProxy's built-in ACME validation rule), and the domain's DNS must resolve to OPNsense. If a domain matches an existing wildcard cert already attached to your HAProxy frontend or ACME Client, HarborBox reuses it automatically.
+    </p>
+  </details>
+</div>
+
 <div class="card">
   <h2>OPNsense Reverse Proxy Backend Map</h2>
   <p class="muted">
     HarborBox serves every assigned site over plain HTTP on its dedicated port so OPNsense can terminate TLS
-    with your self-signed certificate and route hostnames cleanly.
+    and route hostnames cleanly.
   </p>
 
   {% if sites %}
@@ -16,7 +152,7 @@
         <th>Site</th>
         <th>Mode</th>
         <th>Upstream Backend (for OPNsense)</th>
-        <th>Suggested Hostname</th>
+        <th>Custom Domains</th>
       </tr>
     </thead>
     <tbody>
@@ -25,8 +161,19 @@
         <td>{{ s.username }}</td>
         <td><a href="/sites/{{ s.id }}">{{ s.name }}</a></td>
         <td><code>{{ s.mode }}</code></td>
-        <td><code>http://{{ host_display }}:{{ s.port }}</code></td>
-        <td><code>{{ s.name }}.{{ s.username }}.internal.lan</code></td>
+        <td><code>http://{{ opnsense_cfg.backend_host or host_display }}:{{ s.port }}</code></td>
+        <td>
+          {% if s.domains %}
+            {% for d in s.domains %}
+              <div style="margin-bottom:0.2rem;">
+                <a href="https://{{ d.domain }}" target="_blank" rel="noopener"><code>{{ d.domain }}</code></a>
+                <span class="badge badge-{{ d.status|lower }}">{{ d.status }}</span>
+              </div>
+            {% endfor %}
+          {% else %}
+            <span class="muted">Suggested: <code>{{ s.name }}.{{ s.username }}.internal.lan</code></span>
+          {% endif %}
+        </td>
       </tr>
       {% endfor %}
     </tbody>
@@ -34,14 +181,5 @@
   {% else %}
     <p class="muted">Create sites under <a href="/admin/sites">Sites &amp; Ports</a> to populate backend targets.</p>
   {% endif %}
-</div>
-
-<div class="card">
-  <h3>OPNsense Configuration Notes</h3>
-  <ul>
-    <li><strong>TLS Termination:</strong> Terminate HTTPS (443) on OPNsense using your internal CA / self-signed certificate, and forward to HarborBox over plain HTTP (<code>{{ host_display }}:&lt;assigned-port&gt;</code>).</li>
-    <li><strong>Headers &amp; WebSockets:</strong> Enable <code>X-Forwarded-For</code>, <code>X-Forwarded-Proto</code>, and WebSocket upgrade headers (useful for Next.js/Vite/FastAPI apps).</li>
-    <li><strong>Web UI Behind OPNsense:</strong> You can also proxy the HarborBox Web UI itself (<code>http://{{ host_display }}:8000</code>). If you only access the panel over HTTPS via OPNsense, set <code>COOKIE_SECURE=true</code> in <code>.env</code>.</li>
-  </ul>
 </div>
 {% endblock %}

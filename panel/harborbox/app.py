@@ -17,6 +17,16 @@ from pydantic import BaseModel
 from .bootstrap import run_bootstrap
 from .config import Settings
 from .db import Database
+from .opnsense import (
+    KEY_ACME_ACCOUNT_UUID,
+    KEY_ACME_AUTOMATION_UUID,
+    KEY_ACME_VALIDATION_UUID,
+    KEY_BACKEND_HOST,
+    KEY_BLOCKED_DOMAINS,
+    KEY_FRONTEND_UUID,
+    OpnsenseError,
+    OpnsenseManager,
+)
 from .security import (
     SessionManager,
     ValidationError,
@@ -24,6 +34,7 @@ from .security import (
     generate_ssh_keypair,
     hash_linux_password,
     hash_panel_password,
+    validate_domain,
     validate_env_key,
     validate_env_value,
     validate_port,
@@ -69,6 +80,11 @@ class EnvValuePut(BaseModel):
     value: str
 
 
+class DomainCreatePayload(BaseModel):
+    domain: str
+    wait: bool = True
+
+
 def _redirect(url: str, flash_msg: str | None = None, flash_kind: str = "ok") -> RedirectResponse:
     resp = RedirectResponse(url=url, status_code=status.HTTP_303_SEE_OTHER)
     if flash_msg:
@@ -103,6 +119,7 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
         run_bootstrap(cfg)
 
     sessions = SessionManager(secret)
+    opnsense_mgr = OpnsenseManager(cfg, db)
     templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
     app = FastAPI(title="HarborBox", version="0.1.0", docs_url=None, redoc_url=None)
@@ -110,6 +127,7 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
     app.state.db = db
     app.state.sys = sys_mgr
     app.state.sessions = sessions
+    app.state.opnsense = opnsense_mgr
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -175,11 +193,16 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
 
     def _enrich_sites(sites: list[dict]) -> list[dict]:
         sup_statuses = sys_mgr.get_supervisor_statuses()
+        all_domains = db.list_all_domains()
+        domains_by_site: dict[int, list[dict]] = {}
+        for d in all_domains:
+            domains_by_site.setdefault(int(d["site_id"]), []).append(d)
         enriched = []
         for s in sites:
             item = dict(s)
             item["status"] = sys_mgr.site_status(s, sup_statuses)
             item["program_name"] = sys_mgr.program_name(s["username"], s["name"])
+            item["domains"] = domains_by_site.get(int(s["id"]), [])
             enriched.append(item)
         return enriched
 
@@ -222,11 +245,13 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
         sys_mgr.apply_site_change(db, site, prev_mode=None, restart_if_running=True)
         return site
 
-    def _delete_site_and_cleanup(site: dict) -> None:
+    def _delete_site_and_cleanup(site: dict) -> list[str]:
+        opnsense_errors = opnsense_mgr.remove_all_domains_for_site(int(site["id"]))
         sys_mgr.remove_site_runtime(db, site)
         db.delete_site(int(site["id"]))
         sys_mgr.write_caddyfile(db)
         sys_mgr.reload_caddy()
+        return opnsense_errors
 
     # ---- Health ----
 
@@ -351,6 +376,8 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
         logs = sys_mgr.read_site_logs(site, stream="both", lines=150)
         free_ports = db.available_ports()
         selectable_ports = sorted({int(site["port"]), *free_ports})
+        domains = db.list_domains_for_site(site_id)
+        opnsense_cfg = opnsense_mgr.get_config()
         return _render(
             request,
             "site_detail.html",
@@ -361,6 +388,8 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
                 "program_name": sys_mgr.program_name(site["username"], site["name"]),
                 "available_ports": free_ports,
                 "selectable_ports": selectable_ports,
+                "domains": domains,
+                "opnsense_cfg": opnsense_cfg,
             },
         )
 
@@ -409,11 +438,135 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
         except (ValidationError, ValueError, RuntimeError) as exc:
             return _redirect(f"/sites/{site_id}", str(exc), flash_kind="err")
         if int(updated["port"]) != prev_port:
+            sync_errors = opnsense_mgr.sync_site_port_change(site_id, int(updated["port"]))
+            if sync_errors:
+                return _redirect(
+                    f"/sites/{site_id}",
+                    f"Site moved to port {updated['port']}, but OPNsense HAProxy sync failed: {'; '.join(sync_errors)}",
+                    flash_kind="err",
+                )
             return _redirect(
                 f"/sites/{site_id}",
                 f"Updated configuration for '{site['name']}' (now serving on port {updated['port']}).",
             )
         return _redirect(f"/sites/{site_id}", f"Updated configuration for '{site['name']}'.")
+
+    @app.post("/sites/{site_id}/domains/add")
+    def site_domain_add(
+        request: Request,
+        site_id: int,
+        csrf_token: str = Form(""),
+        domain: str = Form(...),
+    ):
+        user, nonce = _require_web_user(request)
+        _verify_csrf(nonce, csrf_token)
+        site = db.get_site_by_id(site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found.")
+        if not _can_access_site(user, site):
+            raise HTTPException(status_code=403, detail="You do not own this site.")
+
+        opnsense_cfg = opnsense_mgr.get_config()
+        if not opnsense_cfg.ready_for_routing:
+            return _redirect(
+                f"/sites/{site_id}",
+                "OPNsense automatic domain provisioning is not configured yet. Ask an administrator to configure OPNsense Guide.",
+                flash_kind="err",
+            )
+        try:
+            clean_domain = validate_domain(domain, opnsense_cfg.blocked_domain_set)
+            rec = db.create_site_domain(site_id, clean_domain)
+            db.update_site_domain(
+                int(rec["id"]),
+                status="provisioning",
+                status_detail="Queued OPNsense certificate & HAProxy configuration...",
+            )
+            opnsense_mgr.provision_domain_async(int(rec["id"]))
+        except ValidationError as exc:
+            return _redirect(f"/sites/{site_id}", str(exc), flash_kind="err")
+        return _redirect(
+            f"/sites/{site_id}",
+            f"Provisioning '{clean_domain}' via OPNsense ACME & HAProxy. Status will update automatically.",
+        )
+
+    @app.get("/sites/{site_id}/domains/status")
+    def site_domains_status(request: Request, site_id: int):
+        user, _ = _require_web_user(request)
+        site = db.get_site_by_id(site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found.")
+        if not _can_access_site(user, site):
+            raise HTTPException(status_code=403, detail="You do not own this site.")
+        return JSONResponse({"domains": db.list_domains_for_site(site_id)})
+
+    @app.post("/sites/{site_id}/domains/{domain_id}/verify")
+    def site_domain_verify(
+        request: Request,
+        site_id: int,
+        domain_id: int,
+        csrf_token: str = Form(""),
+    ):
+        user, nonce = _require_web_user(request)
+        _verify_csrf(nonce, csrf_token)
+        site = db.get_site_by_id(site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found.")
+        if not _can_access_site(user, site):
+            raise HTTPException(status_code=403, detail="You do not own this site.")
+        rec = db.get_domain_by_id(domain_id)
+        if not rec or int(rec["site_id"]) != site_id:
+            return _redirect(f"/sites/{site_id}", "Domain not found.", flash_kind="err")
+        updated = opnsense_mgr.verify_domain(domain_id)
+        kind = "ok" if updated["status"] == "active" else "err"
+        return _redirect(f"/sites/{site_id}", f"{updated['domain']}: {updated['status_detail']}", flash_kind=kind)
+
+    @app.post("/sites/{site_id}/domains/{domain_id}/retry")
+    def site_domain_retry(
+        request: Request,
+        site_id: int,
+        domain_id: int,
+        csrf_token: str = Form(""),
+    ):
+        user, nonce = _require_web_user(request)
+        _verify_csrf(nonce, csrf_token)
+        site = db.get_site_by_id(site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found.")
+        if not _can_access_site(user, site):
+            raise HTTPException(status_code=403, detail="You do not own this site.")
+        rec = db.get_domain_by_id(domain_id)
+        if not rec or int(rec["site_id"]) != site_id:
+            return _redirect(f"/sites/{site_id}", "Domain not found.", flash_kind="err")
+        db.update_site_domain(
+            domain_id,
+            status="provisioning",
+            status_detail="Retrying OPNsense certificate & HAProxy provisioning...",
+        )
+        opnsense_mgr.provision_domain_async(domain_id)
+        return _redirect(f"/sites/{site_id}", f"Retrying OPNsense provisioning for '{rec['domain']}'.")
+
+    @app.post("/sites/{site_id}/domains/{domain_id}/delete")
+    def site_domain_delete(
+        request: Request,
+        site_id: int,
+        domain_id: int,
+        csrf_token: str = Form(""),
+    ):
+        user, nonce = _require_web_user(request)
+        _verify_csrf(nonce, csrf_token)
+        site = db.get_site_by_id(site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found.")
+        if not _can_access_site(user, site):
+            raise HTTPException(status_code=403, detail="You do not own this site.")
+        rec = db.get_domain_by_id(domain_id)
+        if not rec or int(rec["site_id"]) != site_id:
+            return _redirect(f"/sites/{site_id}", "Domain not found.", flash_kind="err")
+        try:
+            opnsense_mgr.remove_domain(domain_id)
+        except OpnsenseError as exc:
+            return _redirect(f"/sites/{site_id}", f"Failed removing '{rec['domain']}' from OPNsense: {exc}", flash_kind="err")
+        return _redirect(f"/sites/{site_id}", f"Removed domain '{rec['domain']}'.")
 
     @app.post("/sites/{site_id}/delete")
     def site_delete(request: Request, site_id: int, csrf_token: str = Form("")):
@@ -848,6 +1001,13 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
             sys_mgr.apply_site_change(db, updated, prev_mode=updated["mode"], restart_if_running=True)
         except (ValidationError, ValueError, RuntimeError) as exc:
             return _redirect("/admin/sites", str(exc), flash_kind="err")
+        sync_errors = opnsense_mgr.sync_site_port_change(site_id, new_port)
+        if sync_errors:
+            return _redirect(
+                "/admin/sites",
+                f"Reassigned '{site['name']}' to port {new_port}, but OPNsense HAProxy sync failed: {'; '.join(sync_errors)}",
+                flash_kind="err",
+            )
         return _redirect("/admin/sites", f"Reassigned '{site['name']}' to port {new_port}.")
 
     @app.post("/admin/sites/{site_id}/delete")
@@ -860,13 +1020,62 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
         _delete_site_and_cleanup(site)
         return _redirect("/admin/sites", f"Removed site '{site['name']}' (port {site['port']}). User files on disk were preserved.")
 
-    # ---- Admin: OPNsense Reverse Proxy Guide ----
+    # ---- Admin: OPNsense Reverse Proxy Guide & Auto-Provisioning ----
 
     @app.get("/admin/proxy-guide", response_class=HTMLResponse)
     def admin_proxy_guide(request: Request):
         _require_admin_user(request)
         sites = _enrich_sites(db.list_sites())
-        return _render(request, "admin_proxy_guide.html", {"sites": sites})
+        return _render(
+            request,
+            "admin_proxy_guide.html",
+            {
+                "sites": sites,
+                "opnsense_cfg": opnsense_mgr.get_config(),
+                "discovery": None,
+            },
+        )
+
+    @app.post("/admin/opnsense/test", response_class=HTMLResponse)
+    def admin_opnsense_test(request: Request, csrf_token: str = Form("")):
+        _, nonce = _require_admin_user(request)
+        _verify_csrf(nonce, csrf_token)
+        sites = _enrich_sites(db.list_sites())
+        discovery = opnsense_mgr.test_and_discover()
+        return _render(
+            request,
+            "admin_proxy_guide.html",
+            {
+                "sites": sites,
+                "opnsense_cfg": opnsense_mgr.get_config(),
+                "discovery": discovery,
+            },
+        )
+
+    @app.post("/admin/opnsense/settings")
+    def admin_opnsense_save_settings(
+        request: Request,
+        csrf_token: str = Form(""),
+        backend_host: str = Form(""),
+        haproxy_frontend_uuid: str = Form(""),
+        acme_account_uuid: str = Form(""),
+        acme_validation_uuid: str = Form(""),
+        acme_automation_uuid: str = Form(""),
+        blocked_domains: str = Form(""),
+    ):
+        _, nonce = _require_admin_user(request)
+        _verify_csrf(nonce, csrf_token)
+        db.set_app_settings(
+            {
+                KEY_BACKEND_HOST: backend_host.strip(),
+                KEY_FRONTEND_UUID: haproxy_frontend_uuid.strip(),
+                KEY_ACME_ACCOUNT_UUID: acme_account_uuid.strip(),
+                KEY_ACME_VALIDATION_UUID: acme_validation_uuid.strip(),
+                KEY_ACME_AUTOMATION_UUID: acme_automation_uuid.strip(),
+                KEY_BLOCKED_DOMAINS: blocked_domains.strip(),
+            }
+        )
+        return _redirect("/admin/proxy-guide", "Saved OPNsense ACME & HAProxy integration settings.")
 
     # ---- Bearer JSON API v1 (for `site` CLI) ----
 
@@ -924,6 +1133,67 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
         _delete_site_and_cleanup(site)
         return {"deleted": True, "site": site["name"], "port": site["port"]}
 
+    @app.get("/api/v1/sites/{name}/domains")
+    def api_list_site_domains(name: str, user: dict = Depends(_require_bearer_user)):
+        site = db.get_site_by_user_and_name(int(user["id"]), name.strip().lower())
+        if not site:
+            raise HTTPException(status_code=404, detail=f"Site '{name}' not found.")
+        return {"site": site["name"], "domains": db.list_domains_for_site(int(site["id"]))}
+
+    @app.post("/api/v1/sites/{name}/domains", status_code=status.HTTP_201_CREATED)
+    def api_add_site_domain(
+        name: str,
+        payload: DomainCreatePayload,
+        user: dict = Depends(_require_bearer_user),
+    ):
+        site = db.get_site_by_user_and_name(int(user["id"]), name.strip().lower())
+        if not site:
+            raise HTTPException(status_code=404, detail=f"Site '{name}' not found.")
+        opnsense_cfg = opnsense_mgr.get_config()
+        if not opnsense_cfg.ready_for_routing:
+            raise HTTPException(
+                status_code=400,
+                detail="OPNsense automatic domain provisioning is not configured on this server.",
+            )
+        try:
+            clean_domain = validate_domain(payload.domain, opnsense_cfg.blocked_domain_set)
+            rec = db.create_site_domain(int(site["id"]), clean_domain)
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if payload.wait:
+            return opnsense_mgr.provision_domain_sync(int(rec["id"]))
+        db.update_site_domain(
+            int(rec["id"]),
+            status="provisioning",
+            status_detail="Queued OPNsense certificate & HAProxy configuration...",
+        )
+        opnsense_mgr.provision_domain_async(int(rec["id"]))
+        return db.get_domain_by_id(int(rec["id"]))
+
+    @app.post("/api/v1/sites/{name}/domains/{domain}/verify")
+    def api_verify_site_domain(name: str, domain: str, user: dict = Depends(_require_bearer_user)):
+        site = db.get_site_by_user_and_name(int(user["id"]), name.strip().lower())
+        if not site:
+            raise HTTPException(status_code=404, detail=f"Site '{name}' not found.")
+        rec = db.get_domain_by_name(domain)
+        if not rec or int(rec["site_id"]) != int(site["id"]):
+            raise HTTPException(status_code=404, detail=f"Domain '{domain}' not found on site '{name}'.")
+        return opnsense_mgr.verify_domain(int(rec["id"]))
+
+    @app.delete("/api/v1/sites/{name}/domains/{domain}")
+    def api_delete_site_domain(name: str, domain: str, user: dict = Depends(_require_bearer_user)):
+        site = db.get_site_by_user_and_name(int(user["id"]), name.strip().lower())
+        if not site:
+            raise HTTPException(status_code=404, detail=f"Site '{name}' not found.")
+        rec = db.get_domain_by_name(domain)
+        if not rec or int(rec["site_id"]) != int(site["id"]):
+            raise HTTPException(status_code=404, detail=f"Domain '{domain}' not found on site '{name}'.")
+        try:
+            opnsense_mgr.remove_domain(int(rec["id"]))
+        except OpnsenseError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        return {"deleted": True, "site": site["name"], "domain": rec["domain"]}
+
     @app.post("/api/v1/sites/{name}/{action}")
     def api_site_action(name: str, action: str, user: dict = Depends(_require_bearer_user)):
         site = db.get_site_by_user_and_name(int(user["id"]), name.strip().lower())
@@ -944,6 +1214,7 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
         site = db.get_site_by_user_and_name(int(user["id"]), name.strip().lower())
         if not site:
             raise HTTPException(status_code=404, detail=f"Site '{name}' not found.")
+        prev_port = int(site["port"])
         try:
             new_port = validate_port(payload.port, cfg) if payload.port is not None else None
             new_mode = (payload.mode if payload.mode is not None else site["mode"]).strip().lower()
@@ -981,6 +1252,10 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
         except RuntimeError as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+        if int(updated["port"]) != prev_port:
+            sync_errors = opnsense_mgr.sync_site_port_change(int(site["id"]), int(updated["port"]))
+            if sync_errors:
+                updated["opnsense_sync_errors"] = sync_errors
         updated["status"] = sys_mgr.site_status(updated)
         return updated
 

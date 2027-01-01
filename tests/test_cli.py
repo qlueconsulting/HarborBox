@@ -114,3 +114,50 @@ def test_site_cli_end_to_end(app, settings, capsys):
     out = capsys.readouterr().out
     assert "8106" in out
     assert 8106 in db.available_ports()
+
+    # Domain CLI commands via mocked OPNsenseManager
+    from harborbox.opnsense import (
+        KEY_ACME_ACCOUNT_UUID,
+        KEY_ACME_VALIDATION_UUID,
+        KEY_BACKEND_HOST,
+        KEY_FRONTEND_UUID,
+        OpnsenseClient,
+    )
+    from tests.test_opnsense import FakeOpnsense
+
+    fake = FakeOpnsense()
+    settings.opnsense_url = "https://opnsense.local"
+    settings.opnsense_api_key = "k"
+    settings.opnsense_api_secret = "s"
+    db.set_app_settings(
+        {
+            KEY_BACKEND_HOST: "192.168.1.50",
+            KEY_FRONTEND_UUID: "fe-https-1",
+            KEY_ACME_ACCOUNT_UUID: "acct-1",
+            KEY_ACME_VALIDATION_UUID: "val-http-1",
+        }
+    )
+    app.state.opnsense._client_factory = lambda cfg: OpnsenseClient(cfg, transport=fake.transport())
+    app.state.opnsense._verifier = lambda domain, timeout=10, fallback_host="": {
+        "active": True,
+        "http_status": 200,
+        "cert_not_after": "2027-08-01T00:00:00Z",
+        "detail": "Verified HTTPS (HTTP 200).",
+    }
+
+    assert cli_mod.run_cli(["domain", "add", "blog", "blog.apps.example.com"], client=bridge) == 0
+    out = capsys.readouterr().out
+    assert "status=active" in out
+    assert "cert=wildcard" in out
+
+    assert cli_mod.run_cli(["domain", "list", "blog"], client=bridge) == 0
+    out = capsys.readouterr().out
+    assert "blog.apps.example.com" in out
+
+    assert cli_mod.run_cli(["domain", "verify", "blog", "blog.apps.example.com"], client=bridge) == 0
+    out = capsys.readouterr().out
+    assert "status=active" in out
+
+    assert cli_mod.run_cli(["domain", "remove", "blog", "blog.apps.example.com"], client=bridge) == 0
+    out = capsys.readouterr().out
+    assert "Removed domain blog.apps.example.com" in out

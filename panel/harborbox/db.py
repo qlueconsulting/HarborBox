@@ -50,6 +50,32 @@ CREATE TABLE IF NOT EXISTS sites (
     created_at TEXT NOT NULL,
     UNIQUE(user_id, name)
 );
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS site_domains (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+    domain TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'provisioning', 'active', 'error')),
+    status_detail TEXT NOT NULL DEFAULT '',
+    cert_mode TEXT NOT NULL DEFAULT 'acme' CHECK(cert_mode IN ('wildcard', 'acme')),
+    acme_cert_uuid TEXT NOT NULL DEFAULT '',
+    cert_ref_id TEXT NOT NULL DEFAULT '',
+    haproxy_server_uuid TEXT NOT NULL DEFAULT '',
+    haproxy_backend_uuid TEXT NOT NULL DEFAULT '',
+    haproxy_acl_uuid TEXT NOT NULL DEFAULT '',
+    haproxy_action_uuid TEXT NOT NULL DEFAULT '',
+    last_verified_at TEXT NOT NULL DEFAULT '',
+    last_http_status INTEGER,
+    cert_not_after TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -408,3 +434,148 @@ class Database:
     def delete_site(self, site_id: int) -> None:
         with self.connect() as conn:
             conn.execute("DELETE FROM sites WHERE id = ?", (site_id,))
+
+    # ---- App Settings (non-secret admin config) ----
+
+    def get_app_settings(self) -> dict[str, str]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT key, value FROM app_settings").fetchall()
+            return {str(r["key"]): str(r["value"]) for r in rows}
+
+    def set_app_settings(self, updates: dict[str, str]) -> None:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            for key, value in updates.items():
+                conn.execute(
+                    """
+                    INSERT INTO app_settings (key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                    """,
+                    (str(key), str(value), now),
+                )
+
+    # ---- Site Domains (OPNsense ACME + HAProxy) ----
+
+    _DOMAIN_UPDATABLE_FIELDS = frozenset(
+        {
+            "status",
+            "status_detail",
+            "cert_mode",
+            "acme_cert_uuid",
+            "cert_ref_id",
+            "haproxy_server_uuid",
+            "haproxy_backend_uuid",
+            "haproxy_acl_uuid",
+            "haproxy_action_uuid",
+            "last_verified_at",
+            "last_http_status",
+            "cert_not_after",
+        }
+    )
+
+    def list_domains_for_site(self, site_id: int) -> list[dict]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM site_domains WHERE site_id = ? ORDER BY domain ASC",
+                (site_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_all_domains(self) -> list[dict]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT d.*, s.name AS site_name, s.port AS site_port, s.user_id, u.username
+                FROM site_domains d
+                JOIN sites s ON s.id = d.site_id
+                JOIN users u ON u.id = s.user_id
+                ORDER BY d.domain ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_domain_by_id(self, domain_id: int) -> dict | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT d.*, s.name AS site_name, s.port AS site_port, s.user_id, u.username
+                FROM site_domains d
+                JOIN sites s ON s.id = d.site_id
+                JOIN users u ON u.id = s.user_id
+                WHERE d.id = ?
+                """,
+                (domain_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def get_domain_by_name(self, domain: str) -> dict | None:
+        cleaned = (domain or "").strip().lower().rstrip(".")
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT d.*, s.name AS site_name, s.port AS site_port, s.user_id, u.username
+                FROM site_domains d
+                JOIN sites s ON s.id = d.site_id
+                JOIN users u ON u.id = s.user_id
+                WHERE d.domain = ?
+                """,
+                (cleaned,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def create_site_domain(self, site_id: int, domain: str) -> dict:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            try:
+                cur = conn.execute(
+                    """
+                    INSERT INTO site_domains (site_id, domain, status, created_at, updated_at)
+                    VALUES (?, ?, 'pending', ?, ?)
+                    """,
+                    (site_id, domain, now, now),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValidationError(f"Domain '{domain}' is already assigned to a site.") from exc
+            domain_id = int(cur.lastrowid)
+        rec = self.get_domain_by_id(domain_id)
+        assert rec is not None
+        return rec
+
+    def update_site_domain(self, domain_id: int, **fields) -> dict:
+        invalid = set(fields.keys()) - self._DOMAIN_UPDATABLE_FIELDS
+        if invalid:
+            raise ValueError(f"Invalid site_domains field(s): {', '.join(sorted(invalid))}")
+        if not fields:
+            rec = self.get_domain_by_id(domain_id)
+            assert rec is not None
+            return rec
+        fields["updated_at"] = utc_now_iso()
+        cols = list(fields.keys())
+        set_clause = ", ".join(f"{c} = ?" for c in cols)
+        values = [fields[c] for c in cols] + [domain_id]
+        with self.connect() as conn:
+            conn.execute(f"UPDATE site_domains SET {set_clause} WHERE id = ?", values)
+        rec = self.get_domain_by_id(domain_id)
+        assert rec is not None
+        return rec
+
+    def delete_site_domain(self, domain_id: int) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM site_domains WHERE id = ?", (domain_id,))
+
+    def count_domains_using_cert_ref(self, cert_ref_id: str, exclude_domain_id: int | None = None) -> int:
+        if not cert_ref_id:
+            return 0
+        with self.connect() as conn:
+            if exclude_domain_id is None:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS c FROM site_domains WHERE cert_ref_id = ?",
+                    (cert_ref_id,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS c FROM site_domains WHERE cert_ref_id = ? AND id != ?",
+                    (cert_ref_id, exclude_domain_id),
+                ).fetchone()
+            return int(row["c"]) if row else 0

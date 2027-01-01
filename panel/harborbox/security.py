@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hmac
 import hashlib
+import ipaddress
 from pathlib import Path, PurePosixPath
 import re
 import secrets
@@ -22,6 +23,9 @@ if TYPE_CHECKING:
 USERNAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,30}$")
 SITE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+RESERVED_DOMAINS = {"localhost", "localdomain"}
+RESERVED_DOMAIN_SUFFIXES = (".localhost", ".localdomain", ".invalid")
 SSH_KEY_TYPES = {
     "ssh-ed25519",
     "ssh-rsa",
@@ -132,6 +136,54 @@ def validate_site_name(name: str) -> str:
         raise ValidationError(
             "Site name must be 1-48 chars, start with a-z or 0-9, and contain only lowercase letters, digits, '-' or '_'."
         )
+    return cleaned
+
+
+def validate_domain(raw_domain: str, blocked_domains: set[str] | None = None) -> str:
+    cleaned = (raw_domain or "").strip().lower()
+    if not cleaned:
+        raise ValidationError("Domain name is required.")
+    if any(ch in cleaned for ch in (" ", "\t", "\n", "\r", "\x00")):
+        raise ValidationError("Domain cannot contain whitespace or control characters.")
+    if "://" in cleaned or "/" in cleaned or ":" in cleaned or "*" in cleaned:
+        raise ValidationError("Enter a bare hostname or subdomain (no http://, path, port, or wildcard).")
+    if cleaned.endswith("."):
+        cleaned = cleaned[:-1]
+    if not cleaned or len(cleaned) > 253:
+        raise ValidationError("Domain must be between 1 and 253 characters.")
+
+    try:
+        ipaddress.ip_address(cleaned)
+        raise ValidationError("IP addresses cannot be used as custom domains.")
+    except ValueError:
+        pass
+
+    labels = cleaned.split(".")
+    if len(labels) < 2:
+        raise ValidationError("Domain must be a fully qualified hostname (e.g. app.example.com).")
+    for label in labels:
+        if not DOMAIN_LABEL_RE.match(label):
+            raise ValidationError(
+                f"Invalid domain label '{label}'. Use only letters, digits, and internal hyphens."
+            )
+    if labels[-1].isdigit():
+        raise ValidationError("Top-level domain cannot be all numeric.")
+
+    if cleaned in RESERVED_DOMAINS or cleaned.endswith(RESERVED_DOMAIN_SUFFIXES):
+        raise ValidationError(f"Domain '{cleaned}' is reserved.")
+
+    if blocked_domains:
+        for rule in blocked_domains:
+            norm = (rule or "").strip().lower().rstrip(".")
+            if not norm:
+                continue
+            if norm.startswith("*."):
+                suffix = norm[1:]  # e.g. ".admin.example.com"
+                if cleaned.endswith(suffix):
+                    raise ValidationError(f"Domain '{cleaned}' is blocked by administrator policy.")
+            elif cleaned == norm:
+                raise ValidationError(f"Domain '{cleaned}' is reserved or blocked by administrator policy.")
+
     return cleaned
 
 

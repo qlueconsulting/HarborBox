@@ -118,6 +118,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_env_unset.add_argument("name", help="Site name")
     p_env_unset.add_argument("key", help="Variable name")
 
+    p_dom = sub.add_parser("domain", help="Manage custom domains via OPNsense ACME & HAProxy")
+    dom_sub = p_dom.add_subparsers(dest="domain_cmd", required=True)
+
+    p_dom_list = dom_sub.add_parser("list", help="List custom domains attached to a site")
+    p_dom_list.add_argument("name", help="Site name")
+
+    p_dom_add = dom_sub.add_parser("add", help="Attach a domain/subdomain and provision TLS + HAProxy")
+    p_dom_add.add_argument("name", help="Site name")
+    p_dom_add.add_argument("domain", help="Domain or subdomain (e.g. app.example.com)")
+    p_dom_add.add_argument("--no-wait", dest="wait", action="store_false", default=True, help="Queue provisioning and return immediately")
+
+    p_dom_verify = dom_sub.add_parser("verify", help="Verify live HTTPS & routing for a domain")
+    p_dom_verify.add_argument("name", help="Site name")
+    p_dom_verify.add_argument("domain", help="Domain or subdomain")
+
+    p_dom_rm = dom_sub.add_parser("remove", help="Remove a domain and clean up its OPNsense HAProxy route")
+    p_dom_rm.add_argument("name", help="Site name")
+    p_dom_rm.add_argument("domain", help="Domain or subdomain")
+
     return parser
 
 
@@ -259,6 +278,37 @@ def run_cli(argv: list[str] | None = None, client: CliClient | None = None) -> i
         if args.env_cmd == "unset":
             cli.request("DELETE", f"/api/v1/sites/{site_q}/env/{urllib.parse.quote(args.key)}")
             print(f"Unset {args.key} on {args.name}.")
+            return 0
+
+    if args.command == "domain":
+        site_q = urllib.parse.quote(args.name)
+        if args.domain_cmd == "list":
+            data = cli.request("GET", f"/api/v1/sites/{site_q}/domains")
+            domains = data.get("domains", [])
+            if not domains:
+                print("No domains attached.")
+                return 0
+            print(f"{'DOMAIN':<32} {'STATUS':<14} {'CERT':<10} {'DETAIL'}")
+            for d in domains:
+                print(f"{d['domain']:<32} {d['status']:<14} {d.get('cert_mode', ''):<10} {d.get('status_detail', '')}")
+            return 0
+        if args.domain_cmd == "add":
+            res = cli.request(
+                "POST",
+                f"/api/v1/sites/{site_q}/domains",
+                body={"domain": args.domain, "wait": args.wait},
+            )
+            print(f"{res['domain']}: status={res['status']} cert={res.get('cert_mode', '')} {res.get('status_detail', '')}".strip())
+            return 0
+        if args.domain_cmd == "verify":
+            dom_q = urllib.parse.quote(args.domain)
+            res = cli.request("POST", f"/api/v1/sites/{site_q}/domains/{dom_q}/verify")
+            print(f"{res['domain']}: status={res['status']} {res.get('status_detail', '')}".strip())
+            return 0
+        if args.domain_cmd == "remove":
+            dom_q = urllib.parse.quote(args.domain)
+            res = cli.request("DELETE", f"/api/v1/sites/{site_q}/domains/{dom_q}")
+            print(f"Removed domain {res.get('domain', args.domain)} from {res.get('site', args.name)}.")
             return 0
 
     return 0

@@ -12,6 +12,7 @@ from harborbox.security import (
     generate_ssh_keypair,
     hash_linux_password,
     hash_panel_password,
+    validate_domain,
     validate_env_key,
     validate_port,
     validate_rel_subpath,
@@ -191,3 +192,37 @@ def test_ssh_keypair_generation():
         generate_ssh_keypair("dsa")
     with pytest.raises(ValidationError):
         generate_ssh_keypair("ed25519", passphrase="bad\x00pass")
+
+
+def test_validate_domain_and_site_domains_db(settings):
+    assert validate_domain("App.Example.COM.") == "app.example.com"
+    for bad in ("", "localhost", "192.168.1.1", "https://app.example.com", "*.example.com", "singlelabel", "app.example.com:443", "bad_name.example.com", "host.123"):
+        with pytest.raises(ValidationError):
+            validate_domain(bad)
+
+    with pytest.raises(ValidationError):
+        validate_domain("router.example.com", blocked_domains={"router.example.com"})
+    with pytest.raises(ValidationError):
+        validate_domain("sub.admin.example.com", blocked_domains={"*.admin.example.com"})
+    assert validate_domain("app.example.com", blocked_domains={"*.admin.example.com"}) == "app.example.com"
+
+    db = Database(settings.db_path, settings)
+    db.init_schema()
+    db.set_app_settings({"k1": "v1"})
+    assert db.get_app_settings()["k1"] == "v1"
+    db.set_app_settings({"k1": "v2"})
+    assert db.get_app_settings()["k1"] == "v2"
+
+    u = db.create_user("duser", "user", hash_panel_password("Pass1234!"), hash_linux_password("Pass1234!", dry_run=True), generate_api_token())
+    s = db.create_site(u["id"], "home", port=8100, mode="static")
+    d1 = db.create_site_domain(s["id"], "app.example.com")
+    assert d1["status"] == "pending"
+    with pytest.raises(ValidationError):
+        db.create_site_domain(s["id"], "app.example.com")
+
+    updated = db.update_site_domain(d1["id"], status="active", cert_ref_id="ref-1", status_detail="ok")
+    assert updated["status"] == "active"
+    assert db.count_domains_using_cert_ref("ref-1") == 1
+    assert db.count_domains_using_cert_ref("ref-1", exclude_domain_id=d1["id"]) == 0
+    db.delete_site_domain(d1["id"])
+    assert db.list_domains_for_site(s["id"]) == []

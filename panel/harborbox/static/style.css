@@ -183,25 +183,25 @@ th {
   letter-spacing: 0.03em;
 }
 
-.badge-running, .badge-static {
+.badge-running, .badge-static, .badge-active {
   background: rgba(34, 197, 94, 0.16);
   color: #86efac;
   border: 1px solid rgba(34, 197, 94, 0.4);
 }
 
-.badge-stopped, .badge-unknown, .badge-dry_run {
+.badge-stopped, .badge-unknown, .badge-dry_run, .badge-pending {
   background: rgba(148, 163, 184, 0.15);
   color: #cbd5e1;
   border: 1px solid rgba(148, 163, 184, 0.35);
 }
 
-.badge-starting, .badge-backoff {
+.badge-starting, .badge-backoff, .badge-provisioning {
   background: rgba(245, 158, 11, 0.15);
   color: #fde68a;
   border: 1px solid rgba(245, 158, 11, 0.4);
 }
 
-.badge-fatal, .badge-exited {
+.badge-fatal, .badge-exited, .badge-error {
   background: rgba(239, 68, 68, 0.15);
   color: #fca5a5;
   border: 1px solid rgba(239, 68, 68, 0.45);

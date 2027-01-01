@@ -605,3 +605,126 @@ def test_port_change_preserves_uploaded_files_and_surfaces_reload_errors(app, se
     assert err_res.status_code == 200
     assert "flash-err" in err_res.text
     assert "caddy reload failed" in err_res.text
+
+
+def test_admin_and_user_opnsense_domain_workflow(app, settings):
+    from harborbox.opnsense import OpnsenseClient
+    from tests.test_opnsense import FakeOpnsense
+
+    fake = FakeOpnsense()
+    settings.opnsense_url = "https://opnsense.local"
+    settings.opnsense_api_key = "test-key"
+    settings.opnsense_api_secret = "test-secret"
+    app.state.opnsense._client_factory = lambda cfg: OpnsenseClient(cfg, transport=fake.transport())
+    app.state.opnsense._verifier = lambda domain, timeout=10, fallback_host="": {
+        "active": True,
+        "http_status": 200,
+        "cert_not_after": "2027-08-01T00:00:00Z",
+        "detail": "Verified HTTPS (HTTP 200).",
+    }
+    # Run async provisioning synchronously inside test to avoid thread timing flakiness
+    app.state.opnsense.provision_domain_async = app.state.opnsense.provision_domain_sync
+
+    admin_client = TestClient(app)
+    admin_client.post("/login", data={"username": "admin", "password": "AdminPassword123!"}, follow_redirects=True)
+    guide = admin_client.get("/admin/proxy-guide")
+    assert guide.status_code == 200
+    admin_csrf = _extract_csrf(guide.text)
+
+    # Test Connection & Load Options discovers frontend & ACME objects
+    test_res = admin_client.post("/admin/opnsense/test", data={"csrf_token": admin_csrf})
+    assert test_res.status_code == 200
+    assert "Connected to OPNsense." in test_res.text
+    assert "HTTPS_Public" in test_res.text
+
+    # Save OPNsense settings
+    save_res = admin_client.post(
+        "/admin/opnsense/settings",
+        data={
+            "csrf_token": admin_csrf,
+            "backend_host": "192.168.1.50",
+            "haproxy_frontend_uuid": "fe-https-1",
+            "acme_account_uuid": "acct-1",
+            "acme_validation_uuid": "val-http-1",
+            "acme_automation_uuid": "auto-reload-1",
+            "blocked_domains": "forbidden.example.com",
+        },
+        follow_redirects=True,
+    )
+    assert save_res.status_code == 200
+    assert "Saved OPNsense" in save_res.text
+
+    # Create user 'dana' and site
+    users_page = admin_client.get("/admin/users")
+    u_csrf = _extract_csrf(users_page.text)
+    admin_client.post(
+        "/admin/users/create",
+        data={"csrf_token": u_csrf, "username": "dana", "role": "user", "password": "DanaPassword1!"},
+        follow_redirects=True,
+    )
+    dana = app.state.db.get_user_by_username("dana")
+    dana_client = TestClient(app)
+    dash = dana_client.post("/login", data={"username": "dana", "password": "DanaPassword1!"}, follow_redirects=True)
+    dana_csrf = _extract_csrf(dash.text)
+
+    # Non-admin must receive 403 on admin OPNsense endpoints
+    assert dana_client.post("/admin/opnsense/test", data={"csrf_token": dana_csrf}).status_code == 403
+    assert dana_client.post("/admin/opnsense/settings", data={"csrf_token": dana_csrf}).status_code == 403
+
+    # Dana creates a static site on 8100
+    dana_client.post("/sites/create", data={"csrf_token": dana_csrf, "name": "portal", "port": "8100", "mode": "static"}, follow_redirects=True)
+    site = app.state.db.get_site_by_user_and_name(dana["id"], "portal")
+    detail = dana_client.get(f"/sites/{site['id']}")
+    site_csrf = _extract_csrf(detail.text)
+
+    # Blocked domain rejected cleanly
+    blocked_res = dana_client.post(
+        f"/sites/{site['id']}/domains/add",
+        data={"csrf_token": site_csrf, "domain": "forbidden.example.com"},
+        follow_redirects=True,
+    )
+    assert "blocked" in blocked_res.text
+
+    # Dana attaches a custom domain (triggers ACME + HAProxy + verify)
+    add_res = dana_client.post(
+        f"/sites/{site['id']}/domains/add",
+        data={"csrf_token": site_csrf, "domain": "dana.custom.org"},
+        follow_redirects=True,
+    )
+    assert add_res.status_code == 200
+    assert "dana.custom.org" in add_res.text
+    dom = app.state.db.get_domain_by_name("dana.custom.org")
+    assert dom is not None
+    assert dom["status"] == "active"
+    assert dom["cert_mode"] == "acme"
+
+    # Changing site port automatically updates HAProxy Real Server port
+    move_res = dana_client.post(
+        f"/sites/{site['id']}/config",
+        data={"csrf_token": site_csrf, "port": "8104", "mode": "static", "static_dir": "public"},
+        follow_redirects=True,
+    )
+    assert move_res.status_code == 200
+    assert fake.servers[dom["haproxy_server_uuid"]]["port"] == "8104"
+
+    # Bearer API v1 domain list / add / verify / remove
+    headers = {"Authorization": f"Bearer {dana['api_token']}"}
+    api_list = dana_client.get("/api/v1/sites/portal/domains", headers=headers)
+    assert api_list.status_code == 200
+    assert len(api_list.json()["domains"]) == 1
+
+    api_add = dana_client.post(
+        "/api/v1/sites/portal/domains",
+        headers=headers,
+        json={"domain": "shop.apps.example.com", "wait": True},
+    )
+    assert api_add.status_code == 201
+    assert api_add.json()["cert_mode"] == "wildcard"
+    assert api_add.json()["status"] == "active"
+
+    # Deleting the site cleans up ALL attached domains from OPNsense
+    del_res = dana_client.post(f"/sites/{site['id']}/delete", data={"csrf_token": site_csrf}, follow_redirects=True)
+    assert del_res.status_code == 200
+    assert app.state.db.list_all_domains() == []
+    assert fake.servers == {}
+    assert fake.acme_certs == {}

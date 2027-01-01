@@ -39,6 +39,7 @@
       <tr>
         <th>Site</th>
         <th>Assigned Port</th>
+        <th>Domains</th>
         <th>Mode</th>
         <th>Status</th>
         <th>Directory</th>
@@ -50,6 +51,18 @@
       <tr>
         <td><a href="/sites/{{ s.id }}"><strong>{{ s.name }}</strong></a></td>
         <td><code>:{{ s.port }}</code></td>
+        <td>
+          {% if s.domains %}
+            {% for d in s.domains %}
+              <div>
+                <a href="https://{{ d.domain }}" target="_blank" rel="noopener"><code>{{ d.domain }}</code></a>
+                <span class="badge badge-{{ d.status|lower }}">{{ d.status }}</span>
+              </div>
+            {% endfor %}
+          {% else %}
+            <span class="muted">—</span>
+          {% endif %}
+        </td>
         <td><code>{{ s.mode }}</code></td>
         <td><span class="badge badge-{{ s.status.state|lower }}">{{ s.status.state }}</span></td>
         <td><code>~/sites/{{ s.name }}</code></td>

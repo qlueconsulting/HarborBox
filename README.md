@@ -75,6 +75,16 @@ HarborBox intentionally serves every site over **plain HTTP** on its assigned po
    - Enable `X-Forwarded-For`, `X-Forwarded-Proto`, and **WebSocket** upgrade headers.
 3. *(Optional)* Proxy the HarborBox Web UI (`http://<docker-host-ip>:8000`) through OPNsense as well; if accessed exclusively over HTTPS, set `COOKIE_SECURE=true` in `.env`.
 
+### Automatic ACME + HAProxy Provisioning (Optional)
+
+HarborBox can automatically configure OPNsense **HAProxy** (Real Server, Backend Pool, Host ACL, Rule, Frontend link) and **ACME Client** (reusing a matching wildcard cert or issuing a per-domain **HTTP-01** cert) when users attach a domain/subdomain to a site, then verify live HTTPS connectivity.
+
+1. In OPNsense, go to **System → Access → Groups → +**, create `harborbox-api`, and assign **only** `Services: ACME Client` and `Services: HAProxy`.
+2. Go to **System → Access → Users → +**, create `harborbox-bot` (shell `/sbin/nologin`), and assign it only to `harborbox-api`.
+3. Re-open `harborbox-bot`, create an **API key**, and add `OPNSENSE_URL`, `OPNSENSE_API_KEY`, and `OPNSENSE_API_SECRET` to HarborBox's `.env` (API key/secret — not the login password).
+4. Open **OPNsense Guide** (`/admin/proxy-guide`), click **Test Connection & Load Options**, select your HAProxy HTTPS frontend and ACME HTTP-01 account/validation/automation, and save.
+5. Port changes on a site automatically update the corresponding HAProxy Real Server port, and deleting a site cleans up its OPNsense rules (preserving shared/wildcard certificates).
+
 ---
 
 ## 4. Publishing Websites (User Guide)

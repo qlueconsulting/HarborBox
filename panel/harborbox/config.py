@@ -32,6 +32,19 @@ class Settings:
     caddy_admin_url: str = "http://127.0.0.1:2019"
     supervisor_conf: str = "/etc/supervisor/supervisord.conf"
     uid_start: int = 2000
+    opnsense_url: str = ""
+    opnsense_api_key: str = ""
+    opnsense_api_secret: str = ""
+    opnsense_verify_ssl: bool = False
+    opnsense_ca_bundle: str = ""
+    opnsense_backend_host: str = ""
+    opnsense_haproxy_frontend_uuid: str = ""
+    opnsense_acme_account_uuid: str = ""
+    opnsense_acme_validation_uuid: str = ""
+    opnsense_acme_automation_uuid: str = ""
+    opnsense_blocked_domains: str = ""
+    opnsense_verify_timeout: int = 10
+    opnsense_acme_poll_timeout: int = 90
 
     def __post_init__(self) -> None:
         self.data_dir = Path(self.data_dir)
@@ -55,6 +68,19 @@ class Settings:
             session_secret=os.environ.get("SESSION_SECRET", "").strip(),
             caddy_admin_url=os.environ.get("CADDY_ADMIN_URL", "http://127.0.0.1:2019").strip(),
             supervisor_conf=os.environ.get("SUPERVISOR_CONF", "/etc/supervisor/supervisord.conf").strip(),
+            opnsense_url=os.environ.get("OPNSENSE_URL", "").strip().rstrip("/"),
+            opnsense_api_key=os.environ.get("OPNSENSE_API_KEY", "").strip(),
+            opnsense_api_secret=os.environ.get("OPNSENSE_API_SECRET", "").strip(),
+            opnsense_verify_ssl=_parse_bool(os.environ.get("OPNSENSE_VERIFY_SSL"), False),
+            opnsense_ca_bundle=os.environ.get("OPNSENSE_CA_BUNDLE", "").strip(),
+            opnsense_backend_host=os.environ.get("OPNSENSE_BACKEND_HOST", "").strip(),
+            opnsense_haproxy_frontend_uuid=os.environ.get("OPNSENSE_HAPROXY_FRONTEND_UUID", "").strip(),
+            opnsense_acme_account_uuid=os.environ.get("OPNSENSE_ACME_ACCOUNT_UUID", "").strip(),
+            opnsense_acme_validation_uuid=os.environ.get("OPNSENSE_ACME_VALIDATION_UUID", "").strip(),
+            opnsense_acme_automation_uuid=os.environ.get("OPNSENSE_ACME_AUTOMATION_UUID", "").strip(),
+            opnsense_blocked_domains=os.environ.get("OPNSENSE_BLOCKED_DOMAINS", "").strip(),
+            opnsense_verify_timeout=int(os.environ.get("OPNSENSE_VERIFY_TIMEOUT", "10")),
+            opnsense_acme_poll_timeout=int(os.environ.get("OPNSENSE_ACME_POLL_TIMEOUT", "90")),
         )
 
     @property
