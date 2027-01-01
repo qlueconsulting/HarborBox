@@ -7,10 +7,13 @@ import sys
 
 import pytest
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+TESTS_DIR = Path(__file__).resolve().parent
+ROOT_DIR = TESTS_DIR.parent
 PANEL_DIR = ROOT_DIR / "panel"
 if str(PANEL_DIR) not in sys.path:
     sys.path.insert(0, str(PANEL_DIR))
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
 
 from harborbox.app import create_app  # noqa: E402
 from harborbox.config import Settings  # noqa: E402

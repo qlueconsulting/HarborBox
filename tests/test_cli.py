@@ -123,7 +123,7 @@ def test_site_cli_end_to_end(app, settings, capsys):
         KEY_FRONTEND_UUID,
         OpnsenseClient,
     )
-    from tests.test_opnsense import FakeOpnsense
+    from test_opnsense import FakeOpnsense
 
     fake = FakeOpnsense()
     settings.opnsense_url = "https://opnsense.local"

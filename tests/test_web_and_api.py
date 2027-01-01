@@ -609,7 +609,7 @@ def test_port_change_preserves_uploaded_files_and_surfaces_reload_errors(app, se
 
 def test_admin_and_user_opnsense_domain_workflow(app, settings):
     from harborbox.opnsense import OpnsenseClient
-    from tests.test_opnsense import FakeOpnsense
+    from test_opnsense import FakeOpnsense
 
     fake = FakeOpnsense()
     settings.opnsense_url = "https://opnsense.local"
