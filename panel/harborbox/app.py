@@ -253,6 +253,33 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
         sys_mgr.reload_caddy()
         return opnsense_errors
 
+    def _safe_domain_next_url(next_url: str, site_id: int, default_url: str) -> str:
+        candidate = (next_url or "").strip()
+        allowed = {"/", "/admin/sites", "/admin/proxy-guide", f"/sites/{site_id}"}
+        return candidate if candidate in allowed else default_url
+
+    def _validate_optional_initial_domain(raw_domain: str) -> str:
+        cleaned = (raw_domain or "").strip()
+        if not cleaned:
+            return ""
+        opnsense_cfg = opnsense_mgr.get_config()
+        if not opnsense_cfg.ready_for_routing:
+            raise ValidationError("OPNsense automatic domain provisioning is not configured yet.")
+        clean_domain = validate_domain(cleaned, opnsense_cfg.blocked_domain_set)
+        if db.get_domain_by_name(clean_domain):
+            raise ValidationError(f"Domain '{clean_domain}' is already assigned to a site.")
+        return clean_domain
+
+    def _queue_site_domain(site_id: int, clean_domain: str) -> dict:
+        rec = db.create_site_domain(site_id, clean_domain)
+        db.update_site_domain(
+            int(rec["id"]),
+            status="provisioning",
+            status_detail="Queued OPNsense certificate & HAProxy configuration...",
+        )
+        opnsense_mgr.provision_domain_async(int(rec["id"]))
+        return rec
+
     # ---- Health ----
 
     @app.get("/healthz")
@@ -308,23 +335,27 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
             return _redirect("/login")
 
         my_sites = _enrich_sites(db.list_sites(user_id=int(user["id"])))
+        my_domains = [d for s in my_sites for d in s.get("domains", [])]
         all_sites = _enrich_sites(db.list_sites()) if user["role"] == "admin" else []
         users = db.list_users() if user["role"] == "admin" else []
         available_ports = db.available_ports()
         suggested_port = available_ports[0] if available_ports else None
         total_ports = cfg.port_range_end - cfg.port_range_start + 1
         used_ports = total_ports - len(available_ports)
+        opnsense_cfg = opnsense_mgr.get_config()
         return _render(
             request,
             "dashboard.html",
             {
                 "my_sites": my_sites,
+                "my_domains": my_domains,
                 "all_sites": all_sites,
                 "users": users,
                 "available_ports": available_ports,
                 "suggested_port": suggested_port,
                 "total_ports": total_ports,
                 "used_ports": used_ports,
+                "opnsense_cfg": opnsense_cfg,
             },
         )
 
@@ -343,11 +374,13 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
         spa_fallback: str | None = Form(None),
         auto_start: str | None = Form(None),
         auto_start_present: str = Form(""),
+        domain: str = Form(""),
     ):
         user, nonce = _require_web_user(request)
         _verify_csrf(nonce, csrf_token)
         auto_start_val = (auto_start is not None) if auto_start_present else True
         try:
+            clean_domain = _validate_optional_initial_domain(domain)
             site = _create_site_for_owner(
                 owner_id=int(user["id"]),
                 name=name,
@@ -359,9 +392,14 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
                 spa_fallback=spa_fallback is not None,
                 auto_start=auto_start_val,
             )
+            if clean_domain:
+                _queue_site_domain(int(site["id"]), clean_domain)
         except (ValidationError, ValueError, RuntimeError) as exc:
             return _redirect("/", str(exc), flash_kind="err")
-        return _redirect(f"/sites/{site['id']}", f"Created site '{site['name']}' on port {site['port']}.")
+        msg = f"Created site '{site['name']}' on port {site['port']}."
+        if clean_domain:
+            msg += f" Provisioning '{clean_domain}' via OPNsense."
+        return _redirect(f"/sites/{site['id']}", msg)
 
     @app.get("/sites/{site_id}", response_class=HTMLResponse)
     def site_detail(request: Request, site_id: int):
@@ -451,6 +489,40 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
             )
         return _redirect(f"/sites/{site_id}", f"Updated configuration for '{site['name']}'.")
 
+    @app.post("/domains/add")
+    def domains_add(
+        request: Request,
+        csrf_token: str = Form(""),
+        site_id: int = Form(...),
+        domain: str = Form(...),
+        next_url: str = Form("/"),
+    ):
+        user, nonce = _require_web_user(request)
+        _verify_csrf(nonce, csrf_token)
+        site = db.get_site_by_id(site_id)
+        if not site:
+            raise HTTPException(status_code=404, detail="Site not found.")
+        if not _can_access_site(user, site):
+            raise HTTPException(status_code=403, detail="You do not own this site.")
+
+        target_url = _safe_domain_next_url(next_url, site_id, "/")
+        opnsense_cfg = opnsense_mgr.get_config()
+        if not opnsense_cfg.ready_for_routing:
+            return _redirect(
+                target_url,
+                "OPNsense automatic domain provisioning is not configured yet. Ask an administrator to configure OPNsense Guide.",
+                flash_kind="err",
+            )
+        try:
+            clean_domain = validate_domain(domain, opnsense_cfg.blocked_domain_set)
+            _queue_site_domain(site_id, clean_domain)
+        except ValidationError as exc:
+            return _redirect(target_url, str(exc), flash_kind="err")
+        return _redirect(
+            target_url,
+            f"Provisioning '{clean_domain}' for '{site['name']}' via OPNsense ACME & HAProxy.",
+        )
+
     @app.post("/sites/{site_id}/domains/add")
     def site_domain_add(
         request: Request,
@@ -475,13 +547,7 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
             )
         try:
             clean_domain = validate_domain(domain, opnsense_cfg.blocked_domain_set)
-            rec = db.create_site_domain(site_id, clean_domain)
-            db.update_site_domain(
-                int(rec["id"]),
-                status="provisioning",
-                status_detail="Queued OPNsense certificate & HAProxy configuration...",
-            )
-            opnsense_mgr.provision_domain_async(int(rec["id"]))
+            _queue_site_domain(site_id, clean_domain)
         except ValidationError as exc:
             return _redirect(f"/sites/{site_id}", str(exc), flash_kind="err")
         return _redirect(
@@ -505,6 +571,7 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
         site_id: int,
         domain_id: int,
         csrf_token: str = Form(""),
+        next_url: str = Form(""),
     ):
         user, nonce = _require_web_user(request)
         _verify_csrf(nonce, csrf_token)
@@ -513,12 +580,13 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
             raise HTTPException(status_code=404, detail="Site not found.")
         if not _can_access_site(user, site):
             raise HTTPException(status_code=403, detail="You do not own this site.")
+        target_url = _safe_domain_next_url(next_url, site_id, f"/sites/{site_id}")
         rec = db.get_domain_by_id(domain_id)
         if not rec or int(rec["site_id"]) != site_id:
-            return _redirect(f"/sites/{site_id}", "Domain not found.", flash_kind="err")
+            return _redirect(target_url, "Domain not found.", flash_kind="err")
         updated = opnsense_mgr.verify_domain(domain_id)
         kind = "ok" if updated["status"] == "active" else "err"
-        return _redirect(f"/sites/{site_id}", f"{updated['domain']}: {updated['status_detail']}", flash_kind=kind)
+        return _redirect(target_url, f"{updated['domain']}: {updated['status_detail']}", flash_kind=kind)
 
     @app.post("/sites/{site_id}/domains/{domain_id}/retry")
     def site_domain_retry(
@@ -526,6 +594,7 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
         site_id: int,
         domain_id: int,
         csrf_token: str = Form(""),
+        next_url: str = Form(""),
     ):
         user, nonce = _require_web_user(request)
         _verify_csrf(nonce, csrf_token)
@@ -534,16 +603,17 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
             raise HTTPException(status_code=404, detail="Site not found.")
         if not _can_access_site(user, site):
             raise HTTPException(status_code=403, detail="You do not own this site.")
+        target_url = _safe_domain_next_url(next_url, site_id, f"/sites/{site_id}")
         rec = db.get_domain_by_id(domain_id)
         if not rec or int(rec["site_id"]) != site_id:
-            return _redirect(f"/sites/{site_id}", "Domain not found.", flash_kind="err")
+            return _redirect(target_url, "Domain not found.", flash_kind="err")
         db.update_site_domain(
             domain_id,
             status="provisioning",
             status_detail="Retrying OPNsense certificate & HAProxy provisioning...",
         )
         opnsense_mgr.provision_domain_async(domain_id)
-        return _redirect(f"/sites/{site_id}", f"Retrying OPNsense provisioning for '{rec['domain']}'.")
+        return _redirect(target_url, f"Retrying OPNsense provisioning for '{rec['domain']}'.")
 
     @app.post("/sites/{site_id}/domains/{domain_id}/delete")
     def site_domain_delete(
@@ -551,6 +621,7 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
         site_id: int,
         domain_id: int,
         csrf_token: str = Form(""),
+        next_url: str = Form(""),
     ):
         user, nonce = _require_web_user(request)
         _verify_csrf(nonce, csrf_token)
@@ -559,14 +630,15 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
             raise HTTPException(status_code=404, detail="Site not found.")
         if not _can_access_site(user, site):
             raise HTTPException(status_code=403, detail="You do not own this site.")
+        target_url = _safe_domain_next_url(next_url, site_id, f"/sites/{site_id}")
         rec = db.get_domain_by_id(domain_id)
         if not rec or int(rec["site_id"]) != site_id:
-            return _redirect(f"/sites/{site_id}", "Domain not found.", flash_kind="err")
+            return _redirect(target_url, "Domain not found.", flash_kind="err")
         try:
             opnsense_mgr.remove_domain(domain_id)
         except OpnsenseError as exc:
-            return _redirect(f"/sites/{site_id}", f"Failed removing '{rec['domain']}' from OPNsense: {exc}", flash_kind="err")
-        return _redirect(f"/sites/{site_id}", f"Removed domain '{rec['domain']}'.")
+            return _redirect(target_url, f"Failed removing '{rec['domain']}' from OPNsense: {exc}", flash_kind="err")
+        return _redirect(target_url, f"Removed domain '{rec['domain']}'.")
 
     @app.post("/sites/{site_id}/delete")
     def site_delete(request: Request, site_id: int, csrf_token: str = Form("")):
@@ -938,6 +1010,7 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
         users = db.list_users()
         available_ports = db.available_ports()
         suggested_port = available_ports[0] if available_ports else None
+        opnsense_cfg = opnsense_mgr.get_config()
         return _render(
             request,
             "admin_sites.html",
@@ -946,6 +1019,7 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
                 "users": users,
                 "available_ports": available_ports,
                 "suggested_port": suggested_port,
+                "opnsense_cfg": opnsense_cfg,
             },
         )
 
@@ -961,6 +1035,7 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
         static_dir: str = Form("public"),
         work_dir: str = Form("."),
         spa_fallback: str | None = Form(None),
+        domain: str = Form(""),
     ):
         _, nonce = _require_admin_user(request)
         _verify_csrf(nonce, csrf_token)
@@ -968,6 +1043,7 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
         if not owner:
             return _redirect("/admin/sites", "Selected user does not exist.", flash_kind="err")
         try:
+            clean_domain = _validate_optional_initial_domain(domain)
             site = _create_site_for_owner(
                 owner_id=user_id,
                 name=name,
@@ -979,9 +1055,14 @@ def create_app(settings: Settings | None = None, bootstrap_on_start: bool = Fals
                 spa_fallback=spa_fallback is not None,
                 auto_start=True,
             )
+            if clean_domain:
+                _queue_site_domain(int(site["id"]), clean_domain)
         except (ValidationError, ValueError, RuntimeError) as exc:
             return _redirect("/admin/sites", str(exc), flash_kind="err")
-        return _redirect("/admin/sites", f"Created site '{site['name']}' for '{owner['username']}' on port {site['port']}.")
+        msg = f"Created site '{site['name']}' for '{owner['username']}' on port {site['port']}."
+        if clean_domain:
+            msg += f" Provisioning '{clean_domain}' via OPNsense."
+        return _redirect("/admin/sites", msg)
 
     @app.post("/admin/sites/{site_id}/port")
     def admin_update_site_port(

@@ -46,12 +46,63 @@
         <label for="start_command">Start Command (required if app)</label>
         <input id="start_command" name="start_command" type="text" placeholder="node server.js">
       </div>
+      <div class="form-row">
+        <label for="domain">Initial Domain / Subdomain (optional, OPNsense HTTPS)</label>
+        <input id="domain" name="domain" type="text" placeholder="app.example.com" {% if not opnsense_cfg.ready_for_routing %}disabled{% endif %}>
+        {% if not opnsense_cfg.ready_for_routing %}
+          <div class="muted" style="font-size:0.78rem;margin-top:0.2rem;">Configure <a href="/admin/proxy-guide">OPNsense Guide</a> first to enable auto-provisioning.</div>
+        {% endif %}
+      </div>
     </div>
     <div class="checkbox-row">
       <input id="spa_fallback" name="spa_fallback" type="checkbox">
       <label for="spa_fallback">Enable SPA fallback (<code>try_files {path} /index.html</code>)</label>
     </div>
     <button type="submit" class="btn">Create Site</button>
+  </form>
+</div>
+
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.75rem;">
+    <div>
+      <h2 style="margin:0;">Provision Domain / Subdomain (OPNsense Reverse Proxy)</h2>
+      <p class="muted" style="margin:0.2rem 0 0;">
+        Attach a domain or subdomain to any hosted site to automatically configure HAProxy and TLS in OPNsense.
+      </p>
+    </div>
+    {% if opnsense_cfg.ready_for_routing %}
+      <span class="badge badge-active">OPNsense Ready</span>
+    {% else %}
+      <a href="/admin/proxy-guide" class="btn btn-secondary btn-sm">Configure OPNsense</a>
+    {% endif %}
+  </div>
+  {% if not opnsense_cfg.ready_for_routing %}
+    <div class="flash flash-err" style="margin-top:0.75rem;">
+      OPNsense automatic domain provisioning is not configured yet. Set it up on <a href="/admin/proxy-guide">OPNsense Guide</a>.
+    </div>
+  {% endif %}
+  <form method="post" action="/domains/add" style="margin-top:0.85rem;">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="next_url" value="/admin/sites">
+    <div style="display:flex;gap:0.6rem;flex-wrap:wrap;align-items:flex-end;">
+      <div class="form-row" style="min-width:240px;margin-bottom:0;">
+        <label for="admin_sites_domain_site_id">Target Site</label>
+        <select id="admin_sites_domain_site_id" name="site_id" required {% if not sites or not opnsense_cfg.ready_for_routing %}disabled{% endif %}>
+          {% if sites %}
+            {% for s in sites %}
+              <option value="{{ s.id }}">{{ s.username }} / {{ s.name }} (:{{ s.port }})</option>
+            {% endfor %}
+          {% else %}
+            <option value="">Create a site first</option>
+          {% endif %}
+        </select>
+      </div>
+      <div class="form-row" style="flex:1;min-width:240px;margin-bottom:0;">
+        <label for="admin_sites_domain">Domain or Subdomain</label>
+        <input id="admin_sites_domain" name="domain" type="text" placeholder="app.example.com" required {% if not sites or not opnsense_cfg.ready_for_routing %}disabled{% endif %}>
+      </div>
+      <button type="submit" class="btn" {% if not sites or not opnsense_cfg.ready_for_routing %}disabled{% endif %}>Add &amp; Provision Domain</button>
+    </div>
   </form>
 </div>
 
@@ -64,6 +115,7 @@
         <th>Port</th>
         <th>Owner</th>
         <th>Site</th>
+        <th>Domains</th>
         <th>Mode</th>
         <th>Status</th>
         <th>Actions</th>
@@ -75,6 +127,18 @@
         <td><code>:{{ s.port }}</code></td>
         <td>{{ s.username }}</td>
         <td><a href="/sites/{{ s.id }}"><strong>{{ s.name }}</strong></a></td>
+        <td>
+          {% if s.domains %}
+            {% for d in s.domains %}
+              <div>
+                <a href="https://{{ d.domain }}" target="_blank" rel="noopener"><code>{{ d.domain }}</code></a>
+                <span class="badge badge-{{ d.status|lower }}">{{ d.status }}</span>
+              </div>
+            {% endfor %}
+          {% else %}
+            <span class="muted">—</span>
+          {% endif %}
+        </td>
         <td><code>{{ s.mode }}</code></td>
         <td><span class="badge badge-{{ s.status.state|lower }}">{{ s.status.state }}</span></td>
         <td>

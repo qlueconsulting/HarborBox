@@ -728,3 +728,211 @@ def test_admin_and_user_opnsense_domain_workflow(app, settings):
     assert app.state.db.list_all_domains() == []
     assert fake.servers == {}
     assert fake.acme_certs == {}
+
+
+def test_domain_creation_on_user_dashboard_and_admin_pages(app, settings):
+    from harborbox.opnsense import (
+        KEY_ACME_ACCOUNT_UUID,
+        KEY_ACME_AUTOMATION_UUID,
+        KEY_ACME_VALIDATION_UUID,
+        KEY_BACKEND_HOST,
+        KEY_BLOCKED_DOMAINS,
+        KEY_FRONTEND_UUID,
+        OpnsenseClient,
+    )
+    from test_opnsense import FakeOpnsense
+
+    fake = FakeOpnsense()
+    settings.opnsense_url = "https://opnsense.local"
+    settings.opnsense_api_key = "test-key"
+    settings.opnsense_api_secret = "test-secret"
+    app.state.db.set_app_settings(
+        {
+            KEY_BACKEND_HOST: "192.168.1.50",
+            KEY_FRONTEND_UUID: "fe-https-1",
+            KEY_ACME_ACCOUNT_UUID: "acct-1",
+            KEY_ACME_VALIDATION_UUID: "val-http-1",
+            KEY_ACME_AUTOMATION_UUID: "auto-reload-1",
+            KEY_BLOCKED_DOMAINS: "blocked.example.com",
+        }
+    )
+    app.state.opnsense._client_factory = lambda cfg: OpnsenseClient(cfg, transport=fake.transport())
+    app.state.opnsense._verifier = lambda domain, timeout=10, fallback_host="": {
+        "active": True,
+        "http_status": 200,
+        "cert_not_after": "2027-08-01T00:00:00Z",
+        "detail": "Verified HTTPS (HTTP 200).",
+    }
+    app.state.opnsense.provision_domain_async = app.state.opnsense.provision_domain_sync
+
+    # Admin login and create two users
+    admin_client = TestClient(app)
+    admin_client.post("/login", data={"username": "admin", "password": "AdminPassword123!"}, follow_redirects=True)
+    users_page = admin_client.get("/admin/users")
+    admin_csrf = _extract_csrf(users_page.text)
+    for uname in ("erin", "frank"):
+        admin_client.post(
+            "/admin/users/create",
+            data={"csrf_token": admin_csrf, "username": uname, "role": "user", "password": f"{uname.capitalize()}Pass123!"},
+            follow_redirects=True,
+        )
+    erin = app.state.db.get_user_by_username("erin")
+    frank = app.state.db.get_user_by_username("frank")
+
+    # Erin logs in and sees the dashboard domain creation card & initial domain field
+    erin_client = TestClient(app)
+    erin_dash = erin_client.post("/login", data={"username": "erin", "password": "ErinPass123!"}, follow_redirects=True)
+    assert "Custom Domains (OPNsense Reverse Proxy)" in erin_dash.text
+    assert 'name="domain"' in erin_dash.text
+    erin_csrf = _extract_csrf(erin_dash.text)
+
+    # Creating a site with a blocked domain must NOT leave an orphan site behind
+    bad_create = erin_client.post(
+        "/sites/create",
+        data={
+            "csrf_token": erin_csrf,
+            "name": "orphancheck",
+            "port": "8100",
+            "mode": "static",
+            "domain": "blocked.example.com",
+        },
+        follow_redirects=True,
+    )
+    assert "blocked" in bad_create.text
+    assert app.state.db.get_site_by_user_and_name(erin["id"], "orphancheck") is None
+
+    # User creates site with valid initial domain via POST /sites/create
+    ok_create = erin_client.post(
+        "/sites/create",
+        data={
+            "csrf_token": erin_csrf,
+            "name": "erinsite",
+            "port": "8100",
+            "mode": "static",
+            "domain": "erin.apps.example.com",
+        },
+        follow_redirects=True,
+    )
+    assert ok_create.status_code == 200
+    assert "erin.apps.example.com" in ok_create.text
+    erin_site = app.state.db.get_site_by_user_and_name(erin["id"], "erinsite")
+    assert erin_site is not None
+    d1 = app.state.db.get_domain_by_name("erin.apps.example.com")
+    assert d1 is not None and d1["status"] == "active" and d1["cert_mode"] == "wildcard"
+
+    # User adds a second domain directly from Dashboard (POST /domains/add)
+    add2 = erin_client.post(
+        "/domains/add",
+        data={
+            "csrf_token": erin_csrf,
+            "site_id": str(erin_site["id"]),
+            "domain": "erin2.apps.example.com",
+            "next_url": "/",
+        },
+        follow_redirects=True,
+    )
+    assert add2.status_code == 200
+    assert "erin2.apps.example.com" in add2.text
+    assert app.state.db.get_domain_by_name("erin2.apps.example.com") is not None
+
+    # Open-redirect protection on next_url
+    redir_res = erin_client.post(
+        "/domains/add",
+        data={
+            "csrf_token": erin_csrf,
+            "site_id": str(erin_site["id"]),
+            "domain": "erin3.apps.example.com",
+            "next_url": "https://evil.example",
+        },
+        follow_redirects=False,
+    )
+    assert redir_res.status_code == 303
+    assert redir_res.headers["location"] == "/"
+
+    # Frank cannot add a domain to Erin's site (403)
+    frank_client = TestClient(app)
+    frank_dash = frank_client.post("/login", data={"username": "frank", "password": "FrankPass123!"}, follow_redirects=True)
+    frank_csrf = _extract_csrf(frank_dash.text)
+    assert (
+        frank_client.post(
+            "/domains/add",
+            data={
+                "csrf_token": frank_csrf,
+                "site_id": str(erin_site["id"]),
+                "domain": "hijack.apps.example.com",
+                "next_url": "/",
+            },
+        ).status_code
+        == 403
+    )
+
+    # Admin creates a site for Frank with an initial domain via /admin/sites/create
+    admin_sites = admin_client.get("/admin/sites")
+    assert "Provision Domain / Subdomain (OPNsense Reverse Proxy)" in admin_sites.text
+    admin_sites_csrf = _extract_csrf(admin_sites.text)
+    admin_create = admin_client.post(
+        "/admin/sites/create",
+        data={
+            "csrf_token": admin_sites_csrf,
+            "user_id": str(frank["id"]),
+            "name": "franksite",
+            "port": "8102",
+            "mode": "static",
+            "domain": "frank.apps.example.com",
+        },
+        follow_redirects=True,
+    )
+    assert admin_create.status_code == 200
+    assert "frank.apps.example.com" in admin_create.text
+    frank_site = app.state.db.get_site_by_user_and_name(frank["id"], "franksite")
+    assert frank_site is not None
+
+    # Admin provisions a domain from /admin/sites (next_url=/admin/sites)
+    admin_add_sites = admin_client.post(
+        "/domains/add",
+        data={
+            "csrf_token": admin_sites_csrf,
+            "site_id": str(frank_site["id"]),
+            "domain": "frank-api.apps.example.com",
+            "next_url": "/admin/sites",
+        },
+        follow_redirects=False,
+    )
+    assert admin_add_sites.status_code == 303
+    assert admin_add_sites.headers["location"] == "/admin/sites"
+
+    # Admin provisions, verifies, and removes a domain from /admin/proxy-guide
+    guide = admin_client.get("/admin/proxy-guide")
+    assert "Create / Provision Domain (OPNsense Reverse Proxy)" in guide.text
+    guide_csrf = _extract_csrf(guide.text)
+    add_guide = admin_client.post(
+        "/domains/add",
+        data={
+            "csrf_token": guide_csrf,
+            "site_id": str(frank_site["id"]),
+            "domain": "frank-guide.apps.example.com",
+            "next_url": "/admin/proxy-guide",
+        },
+        follow_redirects=False,
+    )
+    assert add_guide.status_code == 303
+    assert add_guide.headers["location"] == "/admin/proxy-guide"
+    d_guide = app.state.db.get_domain_by_name("frank-guide.apps.example.com")
+    assert d_guide is not None
+
+    ver_guide = admin_client.post(
+        f"/sites/{frank_site['id']}/domains/{d_guide['id']}/verify",
+        data={"csrf_token": guide_csrf, "next_url": "/admin/proxy-guide"},
+        follow_redirects=False,
+    )
+    assert ver_guide.status_code == 303
+    assert ver_guide.headers["location"] == "/admin/proxy-guide"
+
+    rm_guide = admin_client.post(
+        f"/sites/{frank_site['id']}/domains/{d_guide['id']}/delete",
+        data={"csrf_token": guide_csrf, "next_url": "/admin/proxy-guide"},
+        follow_redirects=False,
+    )
+    assert rm_guide.status_code == 303
+    assert rm_guide.headers["location"] == "/admin/proxy-guide"
+    assert app.state.db.get_domain_by_name("frank-guide.apps.example.com") is None

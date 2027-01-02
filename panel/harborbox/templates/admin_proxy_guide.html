@@ -138,6 +138,45 @@
 </div>
 
 <div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.75rem;">
+    <div>
+      <h2 style="margin:0;">Create / Provision Domain (OPNsense Reverse Proxy)</h2>
+      <p class="muted" style="margin:0.2rem 0 0;">
+        Select any site and enter a domain or subdomain to configure HAProxy and TLS (reuses a matching wildcard cert or issues an HTTP-01 ACME cert).
+      </p>
+    </div>
+    {% if opnsense_cfg.ready_for_routing %}
+      <span class="badge badge-active">OPNsense Ready</span>
+    {% else %}
+      <span class="badge badge-pending">Not Configured</span>
+    {% endif %}
+  </div>
+  <form method="post" action="/domains/add" style="margin-top:0.85rem;">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="next_url" value="/admin/proxy-guide">
+    <div style="display:flex;gap:0.6rem;flex-wrap:wrap;align-items:flex-end;">
+      <div class="form-row" style="min-width:240px;margin-bottom:0;">
+        <label for="proxy_domain_site_id">Target Site</label>
+        <select id="proxy_domain_site_id" name="site_id" required {% if not sites or not opnsense_cfg.ready_for_routing %}disabled{% endif %}>
+          {% if sites %}
+            {% for s in sites %}
+              <option value="{{ s.id }}">{{ s.username }} / {{ s.name }} (:{{ s.port }})</option>
+            {% endfor %}
+          {% else %}
+            <option value="">Create a site first</option>
+          {% endif %}
+        </select>
+      </div>
+      <div class="form-row" style="flex:1;min-width:240px;margin-bottom:0;">
+        <label for="proxy_new_domain">Domain or Subdomain</label>
+        <input id="proxy_new_domain" name="domain" type="text" placeholder="app.example.com" required {% if not sites or not opnsense_cfg.ready_for_routing %}disabled{% endif %}>
+      </div>
+      <button type="submit" class="btn" {% if not sites or not opnsense_cfg.ready_for_routing %}disabled{% endif %}>Add &amp; Provision Domain</button>
+    </div>
+  </form>
+</div>
+
+<div class="card">
   <h2>OPNsense Reverse Proxy Backend Map</h2>
   <p class="muted">
     HarborBox serves every assigned site over plain HTTP on its dedicated port so OPNsense can terminate TLS
@@ -165,9 +204,24 @@
         <td>
           {% if s.domains %}
             {% for d in s.domains %}
-              <div style="margin-bottom:0.2rem;">
+              <div style="margin-bottom:0.35rem;display:flex;gap:0.35rem;flex-wrap:wrap;align-items:center;">
                 <a href="https://{{ d.domain }}" target="_blank" rel="noopener"><code>{{ d.domain }}</code></a>
                 <span class="badge badge-{{ d.status|lower }}">{{ d.status }}</span>
+                <form method="post" action="/sites/{{ s.id }}/domains/{{ d.id }}/verify" class="inline-form">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <input type="hidden" name="next_url" value="/admin/proxy-guide">
+                  <button type="submit" class="btn btn-secondary btn-sm">Verify</button>
+                </form>
+                <form method="post" action="/sites/{{ s.id }}/domains/{{ d.id }}/retry" class="inline-form">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <input type="hidden" name="next_url" value="/admin/proxy-guide">
+                  <button type="submit" class="btn btn-secondary btn-sm">Retry</button>
+                </form>
+                <form method="post" action="/sites/{{ s.id }}/domains/{{ d.id }}/delete" class="inline-form" onsubmit="return confirm('Remove domain {{ d.domain }} and its OPNsense HAProxy route?');">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <input type="hidden" name="next_url" value="/admin/proxy-guide">
+                  <button type="submit" class="btn btn-danger btn-sm">Remove</button>
+                </form>
               </div>
             {% endfor %}
           {% else %}
